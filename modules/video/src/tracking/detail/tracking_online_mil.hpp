@@ -35,6 +35,8 @@ public:
     void init(const ClfMilBoost::Params& parameters = ClfMilBoost::Params());
     void update(const Mat& posx, const Mat& negx);
     std::vector<float> classify(const Mat& x, bool logR = true);
+    //! Same as classify(x, logR) but writes into a caller-owned vector (its capacity is reused).
+    void classify(const Mat& x, std::vector<float>& res, bool logR = true);
 
     inline float sigmoid(float x)
     {
@@ -42,11 +44,29 @@ public:
     }
 
 private:
+    struct SortEntry
+    {
+        float _val;
+        int _ind;
+    };
+
     uint _numsamples;
     ClfMilBoost::Params _myParams;
     std::vector<int> _selectors;
-    std::vector<ClfOnlineStump*> _weakclf;
+    std::vector<Ptr<ClfOnlineStump> > _weakclf;
     uint _counter;
+
+    /* Per-instance training/classification scratch (formerly per-call
+     * vectors, and a function-local static Hpos/Hneg shared by every booster
+     * in the process). Only meaningful during one update()/classify() call;
+     * capacity follows the largest sample count seen. */
+    std::vector<float> _Hpos, _Hneg;
+    std::vector<float> _pospred, _negpred;  // [weak classifier][sample], flattened
+    std::vector<float> _poslikl, _neglikl, _likl;
+    std::vector<int> _order;
+    std::vector<SortEntry> _sortScratch;
+    std::vector<float> _tr;
+    std::vector<float> _sqdev;  // [weak classifier][sample]: one disjoint slice per stump
 };
 
 class ClfOnlineStump
@@ -66,10 +86,18 @@ public:
     bool classify(const Mat& x, int i);
     float classifyF(const Mat& x, int i);
     std::vector<float> classifySetF(const Mat& x);
+    //! Same as classifySetF(x) but writes x.rows values to res.
+    void classifySetF(const Mat& x, float* res);
 
 private:
+    friend class ClfMilBoost;
+    // update() body; `scratch` must hold max(posx.rows, negx.rows) floats.
+    void updateWithScratch(const Mat& posx, const Mat& negx, float* scratch);
+    float meanSquaredDeviation(const Mat& x, float mu, float* scratch);
+
     bool _trained;
     int _ind;
+    std::vector<float> _sqdev;  // scratch for direct update() calls only
 };
 
 //! @}

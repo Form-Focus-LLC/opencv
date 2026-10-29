@@ -27,15 +27,28 @@ void TrackerSampler::sampling(const Mat& image, Rect boundingBox)
     for (size_t i = 0; i < samplers.size(); i++)
     {
         CV_DbgAssert(samplers[i]);
+        if (i == 0)
+        {
+            // The first algorithm writes straight into the (just cleared)
+            // sample list, so its capacity is reused across frames. This is
+            // equivalent to the previous "sample into an empty temporary and
+            // append everything" sequence.
+            try
+            {
+                samplers[i]->sampling(image, boundingBox, samples);
+            }
+            catch (...)
+            {
+                samples.clear();  // as before: nothing is published on failure
+                throw;
+            }
+            continue;
+        }
         std::vector<Mat> current_samples;
         samplers[i]->sampling(image, boundingBox, current_samples);
 
         //push in samples all current_samples
-        for (size_t j = 0; j < current_samples.size(); j++)
-        {
-            std::vector<Mat>::iterator it = samples.end();
-            samples.insert(it, current_samples.at(j));
-        }
+        samples.insert(samples.end(), current_samples.begin(), current_samples.end());
     }
 
     blockAddTrackerSampler = true;

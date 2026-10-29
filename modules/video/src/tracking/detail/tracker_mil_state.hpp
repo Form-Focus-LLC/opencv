@@ -80,6 +80,15 @@ private:
     int numFeatures;
 
     ConfidenceMap currentConfidenceMap;
+
+    /* Packing scratch owned by this estimator. prepareData() returns row-range
+     * views of these blocks that live only for the duration of one
+     * classification/update call (the classifier keeps statistics, never the
+     * matrices); a block is rewritten only while this estimator is its sole
+     * owner, otherwise a fresh block is allocated. */
+    Mat positiveBlock;
+    Mat negativeBlock;
+    std::vector<float> probabilities;
 };
 
 }}}  // namespace cv::detail::tracking

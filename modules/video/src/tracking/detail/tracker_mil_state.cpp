@@ -78,12 +78,35 @@ Ptr<TrackerTargetState> TrackerStateEstimatorMILBoosting::estimateImpl(const std
 
     prepareData(currentConfidenceMap, positiveStates, negativeStates);
 
-    std::vector<float> prob = boostMILModel.classify(positiveStates);
+    boostMILModel.classify(positiveStates, probabilities);
 
-    int bestind = max_idx(prob);
+    int bestind = max_idx(probabilities);
     //float resp = prob[bestind];
 
     return currentConfidenceMap.at(bestind).first;
+}
+
+/* Makes `out` a rows x cols CV_32FC1 matrix backed by `block`. The result is
+ * continuous and has exactly the shape the former per-call create() produced
+ * (including rows == 0, which allocates nothing). */
+static void packingView(Mat& block, int rows, int cols, Mat& out)
+{
+    out.release();
+    if (rows <= 0 || cols <= 0)
+    {
+        out.create(rows, cols, CV_32FC1);
+        return;
+    }
+    const bool exclusive = block.u && CV_XADD(&block.u->refcount, 0) == 1;
+    if (!(exclusive && block.cols == cols && block.rows >= rows))
+    {
+        int capacity = rows;
+        if (exclusive && block.cols == cols)
+            capacity = std::max(capacity, block.rows);
+        block.release();
+        block.create(capacity, cols, CV_32FC1);
+    }
+    out = block.rowRange(0, rows);
 }
 
 void TrackerStateEstimatorMILBoosting::prepareData(const ConfidenceMap& confidenceMap, Mat& positive, Mat& negative)
@@ -94,7 +117,8 @@ void TrackerStateEstimatorMILBoosting::prepareData(const ConfidenceMap& confiden
 
     for (size_t i = 0; i < confidenceMap.size(); i++)
     {
-        Ptr<TrackerMILTargetState> currentTargetState = confidenceMap.at(i).first.staticCast<TrackerMILTargetState>();
+        // Borrowed pointer: the map keeps the state alive during this call.
+        const TrackerMILTargetState* currentTargetState = static_cast<const TrackerMILTargetState*>(confidenceMap.at(i).first.get());
         CV_DbgAssert(currentTargetState);
         if (currentTargetState->isTargetFg())
             posCounter++;
@@ -102,8 +126,8 @@ void TrackerStateEstimatorMILBoosting::prepareData(const ConfidenceMap& confiden
             negCounter++;
     }
 
-    positive.create(posCounter, numFeatures, CV_32FC1);
-    negative.create(negCounter, numFeatures, CV_32FC1);
+    packingView(positiveBlock, posCounter, numFeatures, positive);
+    packingView(negativeBlock, negCounter, numFeatures, negative);
 
     //TODO change with mat fast access
     //initialize trainData (positive and negative)
@@ -112,7 +136,7 @@ void TrackerStateEstimatorMILBoosting::prepareData(const ConfidenceMap& confiden
     int nc = 0;
     for (size_t i = 0; i < confidenceMap.size(); i++)
     {
-        Ptr<TrackerMILTargetState> currentTargetState = confidenceMap.at(i).first.staticCast<TrackerMILTargetState>();
+        const TrackerMILTargetState* currentTargetState = static_cast<const TrackerMILTargetState*>(confidenceMap.at(i).first.get());
         Mat stateFeatures = currentTargetState->getFeatures();
 
         if (currentTargetState->isTargetFg())
@@ -143,11 +167,15 @@ void TrackerStateEstimatorMILBoosting::updateImpl(std::vector<ConfidenceMap>& co
     {
         //this is the first time that the classifier is built
         //init MIL
-        boostMILModel.init();
+        ClfMilBoost::Params classifierParams;
+        classifierParams._numFeat = numFeatures;
+        classifierParams._numSel = std::min(classifierParams._numSel, numFeatures);
+        boostMILModel.init(classifierParams);
         trained = true;
     }
 
-    ConfidenceMap lastConfidenceMap = confidenceMaps.back();
+    // Read-only use of the newest history entry; no copy of the map.
+    const ConfidenceMap& lastConfidenceMap = confidenceMaps.back();
     Mat positiveStates;
     Mat negativeStates;
 

@@ -55,11 +55,29 @@ protected:
     void modelUpdateImpl() CV_OVERRIDE;
 
 private:
+    typedef TrackerStateEstimatorMILBoosting::TrackerMILTargetState MILTargetState;
+
+    void acquireStates(size_t count);
+
     int mode;
     std::vector<Mat> currentSample;
 
     int width;  //initial width of the boundingBox
     int height;  //initial height of the boundingBox
+
+    /* Target-state objects owned by this model. A pooled state is handed out
+     * again only when the pool holds its last reference (use_count() == 1),
+     * i.e. after every confidence map, history entry, trajectory slot and
+     * caller-held Ptr has released it; until then its position, size, label
+     * and feature view never change. Idle states drop their feature views so
+     * they do not pin response storage. */
+    std::vector<Ptr<MILTargetState> > statePool;
+    std::vector<size_t> acquired;  // pool indices of exclusive states for the current batch
+    size_t largestBatch;
+
+    // Cleared buffers of confidence maps evicted from the history; reused for
+    // the next current confidence map instead of allocating a fresh one.
+    std::vector<ConfidenceMap> spareMaps;
 };
 
 }}}  // namespace cv::tracking::impl

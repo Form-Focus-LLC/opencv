@@ -60,7 +60,11 @@ void TrackerModel::modelUpdate()
         int l = maxCMLength / 2;
         trajectory.erase(trajectory.begin(), trajectory.begin() + l);
     }
-    confidenceMaps.push_back(currentConfidenceMap);
+    // Hand the current map over to the history instead of copying it (the
+    // current map is cleared right below anyway): no per-update allocation of
+    // a history entry, and the same entries/states end up in the history.
+    confidenceMaps.push_back(ConfidenceMap());
+    confidenceMaps.back().swap(currentConfidenceMap);
     stateEstimator->update(confidenceMaps);
 
     clearCurrentConfidenceMap();
