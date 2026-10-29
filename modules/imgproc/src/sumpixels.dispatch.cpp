@@ -47,6 +47,7 @@
 
 #include "sumpixels.simd.hpp"
 #include "sumpixels.simd_declarations.hpp" // defines CV_CPU_DISPATCH_MODES_ALL=AVX2,...,BASELINE based on CMakeLists.txt content
+#include "opencv2/core/opencl/ocl_defs.hpp"
 
 
 namespace cv {
@@ -450,14 +451,14 @@ void integral(InputArray _src, OutputArray _sum, OutputArray _sqsum, OutputArray
                   src.cols, src.rows, cn);
 }
 
-void integral( InputArray src, OutputArray sum, int sdepth )
+void integral( InputArray src, OutputArray sum, const int sdepth )
 {
     CV_INSTRUMENT_REGION();
 
     integral( src, sum, noArray(), noArray(), sdepth );
 }
 
-void integral( InputArray src, OutputArray sum, OutputArray sqsum, int sdepth, int sqdepth )
+void integral( InputArray src, OutputArray sum, OutputArray sqsum, const int sdepth, const int sqdepth )
 {
     CV_INSTRUMENT_REGION();
 

@@ -11,20 +11,20 @@ namespace cv {
 inline namespace tracking {
 namespace impl {
 
-using cv::detail::tracking::internal::TrackerFeatureHAAR;
+using detail::tracking::internal::TrackerFeatureHAAR;
 
 
 class TrackerMILImpl CV_FINAL : public TrackerMIL
 {
 public:
-    TrackerMILImpl(const TrackerMIL::Params& parameters);
+    TrackerMILImpl(const Params& parameters);
 
-    virtual void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
-    virtual bool update(InputArray image, Rect& boundingBox) CV_OVERRIDE;
+    void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
+    bool update(InputArray image, Rect& boundingBox) CV_OVERRIDE;
 
     void compute_integral(const Mat& img, Mat& ii_img);
 
-    TrackerMIL::Params params;
+    Params params;
 
     Ptr<TrackerMILModel> model;
     Ptr<TrackerSampler> sampler;
@@ -51,7 +51,7 @@ private:
     ConfidenceMap detectionMap;
 };
 
-TrackerMILImpl::TrackerMILImpl(const TrackerMIL::Params& parameters)
+TrackerMILImpl::TrackerMILImpl(const Params& parameters)
     : params(parameters)
 {
     // nothing
@@ -60,7 +60,7 @@ TrackerMILImpl::TrackerMILImpl(const TrackerMIL::Params& parameters)
 /* Returns `block(0,0,cols,rows)` of a block of the requested type that only
  * `block` owns, (re)allocating when it is too small, of another type, or still
  * referenced elsewhere (the old storage then stays with its other owners). */
-static Mat reuseBlock(Mat& block, int rows, int cols, int type)
+static Mat reuseBlock(Mat& block, const int rows, const int cols, const int type)
 {
     const bool exclusive = block.u && CV_XADD(&block.u->refcount, 0) == 1;
     if (!(exclusive && block.type() == type && block.rows >= rows && block.cols >= cols))
@@ -77,22 +77,22 @@ static Mat reuseBlock(Mat& block, int rows, int cols, int type)
     return block(Rect(0, 0, cols, rows));
 }
 
-Mat TrackerMILImpl::acquireIntegral(int rows, int cols)
+Mat TrackerMILImpl::acquireIntegral(const int rows, const int cols)
 {
-    const size_t maxPooled = 3;  // current frame + previous frame's live samples + slack
+    constexpr size_t maxPooled = 3;  // current frame + previous frame's live samples + slack
     int fit = -1, idle = -1;
     for (size_t i = 0; i < integralPool.size(); i++)
     {
-        Mat& block = integralPool[i];
+        const Mat& block = integralPool[i];
         if (!block.u || CV_XADD(&block.u->refcount, 0) != 1)
             continue;  // previous samples still view this block
         if (block.rows >= rows && block.cols >= cols)
         {
-            fit = (int)i;
+            fit = static_cast<int>(i);
             break;
         }
         if (idle < 0)
-            idle = (int)i;
+            idle = static_cast<int>(i);
     }
     if (fit >= 0)
         return reuseBlock(integralPool[fit], rows, cols, CV_32FC1);
@@ -118,7 +118,7 @@ void TrackerMILImpl::compute_integral(const Mat& img, Mat& ii_img)
     {
         integral(img, ii, CV_32F);
     }
-    else if (img.depth() == CV_8U && (uint64)img.rows * (uint64)img.cols * 255u <= (uint64)(1u << 24))
+    else if (img.depth() == CV_8U && static_cast<uint64>(img.rows) * static_cast<uint64>(img.cols) * 255u <= static_cast<uint64>(1u << 24))
     {
         // Every partial sum is an integer <= 2^24 and hence exact in float,
         // whatever code path integral() takes for 1 or N channels, so
@@ -150,8 +150,8 @@ void TrackerMILImpl::init(InputArray image, const Rect& boundingBox)
     int64 maxArea = 0;
     for (int factor = 2; factor <= 3; ++factor)
     {
-        maxArea = std::max(maxArea, int64((boundingBox.width - 1) / factor * factor) * (boundingBox.height - 1));
-        maxArea = std::max(maxArea, int64((boundingBox.height - 1) / factor * factor) * (boundingBox.width - 1));
+        maxArea = std::max(maxArea, static_cast<int64>((boundingBox.width - 1) / factor * factor) * (boundingBox.height - 1));
+        maxArea = std::max(maxArea, static_cast<int64>((boundingBox.height - 1) / factor * factor) * (boundingBox.width - 1));
     }
     if (maxArea < 9)
         CV_Error(Error::StsBadArg, "MIL seed is too small for Haar features");
@@ -174,7 +174,7 @@ void TrackerMILImpl::init(InputArray image, const Rect& boundingBox)
         CSCparameters.trackMaxPosNum = params.samplerTrackMaxPosNum;
         CSCparameters.trackMaxNegNum = params.samplerTrackMaxNegNum;
 
-        Ptr<TrackerSamplerAlgorithm> CSCSampler = makePtr<TrackerSamplerCSC>(CSCparameters);
+        const Ptr<TrackerSamplerAlgorithm> CSCSampler = makePtr<TrackerSamplerCSC>(CSCparameters);
         CV_Assert(sampler->addTrackerSamplerAlgorithm(CSCSampler));
 
         //or add CSC sampler with default parameters
@@ -246,9 +246,12 @@ bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
     compute_integral(image.getMat(), intImage);
 
     //get the last location [AAM] X(k-1)
-    Ptr<TrackerTargetState> lastLocation = model->getLastTargetState();
-    Rect lastBoundingBox((int)lastLocation->getTargetPosition().x, (int)lastLocation->getTargetPosition().y, lastLocation->getTargetWidth(),
-            lastLocation->getTargetHeight());
+    const Ptr<TrackerTargetState> lastLocation = model->getLastTargetState();
+    const Rect lastBoundingBox(
+        static_cast<int>(lastLocation->getTargetPosition().x),
+        static_cast<int>(lastLocation->getTargetPosition().y),
+        lastLocation->getTargetWidth(),
+        lastLocation->getTargetHeight());
 
     //sampling new frame based on last location
     auto& samplers = sampler->getSamplers();
@@ -284,9 +287,12 @@ bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
         return false;
     }
 
-    Ptr<TrackerTargetState> currentState = model->getLastTargetState();
-    boundingBox = Rect((int)currentState->getTargetPosition().x, (int)currentState->getTargetPosition().y, currentState->getTargetWidth(),
-            currentState->getTargetHeight());
+    const Ptr<TrackerTargetState> currentState = model->getLastTargetState();
+    boundingBox = Rect(
+        static_cast<int>(currentState->getTargetPosition().x),
+        static_cast<int>(currentState->getTargetPosition().y),
+        currentState->getTargetWidth(),
+        currentState->getTargetHeight());
 
     //sampling new frame based on new location
     //Positive sampling
@@ -341,19 +347,14 @@ TrackerMIL::Params::Params()
     featureSetNumFeatures = 250;
 }
 
-TrackerMIL::TrackerMIL()
-{
-    // nothing
-}
+TrackerMIL::TrackerMIL() = default;
 
-TrackerMIL::~TrackerMIL()
-{
-    // nothing
-}
 
-Ptr<TrackerMIL> TrackerMIL::create(const TrackerMIL::Params& parameters)
+TrackerMIL::~TrackerMIL() = default;
+
+Ptr<TrackerMIL> TrackerMIL::create(const Params& parameters)
 {
-    return makePtr<tracking::impl::TrackerMILImpl>(parameters);
+    return makePtr<impl::TrackerMILImpl>(parameters);
 }
 
 }  // namespace cv

@@ -23,13 +23,19 @@ TrackerMILModel::TrackerMILModel(const Rect& boundingBox)
     height = boundingBox.height;
     largestBatch = 0;
 
-    Ptr<TrackerStateEstimatorMILBoosting::TrackerMILTargetState> initState = Ptr<TrackerStateEstimatorMILBoosting::TrackerMILTargetState>(
-            new TrackerStateEstimatorMILBoosting::TrackerMILTargetState(Point2f((float)boundingBox.x, (float)boundingBox.y), boundingBox.width, boundingBox.height,
-                    true, Mat()));
-    trajectory.push_back(initState);
+    auto initState = Ptr<TrackerStateEstimatorMILBoosting::TrackerMILTargetState>(
+            new TrackerStateEstimatorMILBoosting::TrackerMILTargetState(
+                Point2f(static_cast<float>(boundingBox.x), static_cast<float>(boundingBox.y)),
+                boundingBox.width,
+                boundingBox.height,
+                true,
+                Mat()
+            )
+        );
+    trajectory.emplace_back(initState);
 }
 
-void TrackerMILModel::acquireStates(size_t count)
+void TrackerMILModel::acquireStates(const size_t count)
 {
     acquired.clear();
     largestBatch = std::max(largestBatch, count);
@@ -63,19 +69,19 @@ void TrackerMILModel::responseToConfidenceMap(const std::vector<Mat>& responses,
     }
 
     size_t count = 0;
-    for (size_t i = 0; i < responses.size(); i++)
-        count += (size_t)std::max(responses[i].cols, 0);
+    for (const auto & response : responses)
+        count += static_cast<size_t>(std::max(response.cols, 0));
     acquireStates(count);
     const size_t required = confidenceMap.size() + count;
     if (confidenceMap.capacity() < required)
         confidenceMap.reserve(std::max(required, 2 * confidenceMap.capacity()));
     size_t next = 0;
 
-    for (size_t i = 0; i < responses.size(); i++)
+    for (const auto & response : responses)
     {
         //for each column (one sample) there are #num_feature
         //get informations from currentSample
-        for (int j = 0; j < responses.at(i).cols; j++)
+        for (int j = 0; j < response.cols; j++)
         {
 
             Size currentSize;
@@ -92,7 +98,7 @@ void TrackerMILModel::responseToConfidenceMap(const std::vector<Mat>& responses,
             }
 
             //get the column of the HAAR responses
-            Mat singleResponse = responses.at(i).col(j);
+            Mat singleResponse = response.col(j);
 
             //create the state (a pooled object nobody else references, or a new one)
             Ptr<TrackerTargetState> currentState;
@@ -108,11 +114,16 @@ void TrackerMILModel::responseToConfidenceMap(const std::vector<Mat>& responses,
             }
             else
             {
-                currentState = makePtr<MILTargetState>(currentOfs, width, height, foreground, singleResponse);
+                currentState = makePtr<MILTargetState>(
+                        currentOfs,
+                        width,
+                        height,
+                        foreground, singleResponse
+                    );
             }
             next++;
 
-            confidenceMap.push_back(std::make_pair(currentState, 0.0f));
+            confidenceMap.emplace_back(currentState, 0.0f);
         }
     }
     acquired.clear();
@@ -134,18 +145,18 @@ void TrackerMILModel::modelUpdateImpl()
     // performs right after this call. The evicted maps release their states
     // now (instead of a few statements later) and their buffers are kept;
     // the base class then erases the emptied entries as before.
-    if (maxCMLength != -1 && (int)confidenceMaps.size() >= maxCMLength - 1)
+    if (maxCMLength != -1 && static_cast<int>(confidenceMaps.size()) >= maxCMLength - 1)
     {
-        const int l = std::min(maxCMLength / 2, (int)confidenceMaps.size());
-        const size_t maxSpare = 8;
+        const int l = std::min(maxCMLength / 2, static_cast<int>(confidenceMaps.size()));
         for (int i = 0; i < l; i++)
         {
+            constexpr size_t maxSpare = 8;
             ConfidenceMap evicted;
             evicted.swap(confidenceMaps[i]);
             evicted.clear();
             if (spareMaps.size() < maxSpare)
             {
-                spareMaps.push_back(ConfidenceMap());
+                spareMaps.emplace_back();
                 spareMaps.back().swap(evicted);
             }
         }
