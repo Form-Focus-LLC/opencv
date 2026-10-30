@@ -17,7 +17,7 @@ using namespace cv::detail::tracking;
 /**
  * \brief Implementation of TrackerModel for MIL algorithm
  */
-class TrackerMILModel : public detail::TrackerModel
+class TrackerMILModel : public TrackerModel
 {
 public:
     enum
@@ -31,17 +31,20 @@ public:
    * \brief Constructor
    * \param boundingBox The first boundingBox
    */
-    TrackerMILModel(const Rect& boundingBox);
+    explicit TrackerMILModel(const Rect& boundingBox);
 
     /**
    * \brief Destructor
    */
-    ~TrackerMILModel() {}
+    ~TrackerMILModel() override = default;
 
     /**
    * \brief Set the mode
    */
     void setMode(int trainingMode, const std::vector<Mat>& samples);
+
+    // Localization can advance without training; bound trajectory in that case too.
+    void commitVerifiedState(const Ptr<TrackerTargetState>& state);
 
     /**
    * \brief Create the ConfidenceMap from a list of responses

@@ -469,7 +469,7 @@ public:
     CV_WRAP virtual void calc(InputArray prevImg, InputArray nextImg,
                       InputArray prevPts, InputOutputArray nextPts,
                       OutputArray status,
-                      OutputArray err = cv::noArray()) = 0;
+                      OutputArray err = noArray()) = 0;
 };
 
 
@@ -683,7 +683,7 @@ public:
 
     @param preset one of PRESET_ULTRAFAST, PRESET_FAST and PRESET_MEDIUM
     */
-    CV_WRAP static Ptr<DISOpticalFlow> create(int preset = DISOpticalFlow::PRESET_FAST);
+    CV_WRAP static Ptr<DISOpticalFlow> create(int preset = PRESET_FAST);
 };
 
 /** @brief Class used for calculating a sparse optical flow.
@@ -767,7 +767,7 @@ class CV_EXPORTS_W TrackerMIL : public Tracker
 protected:
     TrackerMIL();  // use ::create()
 public:
-    virtual ~TrackerMIL() CV_OVERRIDE;
+    ~TrackerMIL() CV_OVERRIDE;
 
     struct CV_EXPORTS_W_SIMPLE Params
     {
@@ -786,6 +786,7 @@ public:
      *  @param parameters MIL parameters TrackerMIL::Params
      */
     static CV_WRAP
+    // Java bindings require class-qualified nested types and default values.
     Ptr<TrackerMIL> create(const TrackerMIL::Params &parameters = TrackerMIL::Params());
 
     //void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
@@ -814,7 +815,7 @@ class CV_EXPORTS_W TrackerGOTURN : public Tracker
 protected:
     TrackerGOTURN();  // use ::create()
 public:
-    virtual ~TrackerGOTURN() CV_OVERRIDE;
+    ~TrackerGOTURN() CV_OVERRIDE;
 
     struct CV_EXPORTS_W_SIMPLE Params
     {
@@ -845,7 +846,7 @@ class CV_EXPORTS_W TrackerDaSiamRPN : public Tracker
 protected:
     TrackerDaSiamRPN();  // use ::create()
 public:
-    virtual ~TrackerDaSiamRPN() CV_OVERRIDE;
+    ~TrackerDaSiamRPN() CV_OVERRIDE;
 
     struct CV_EXPORTS_W_SIMPLE Params
     {
@@ -894,7 +895,7 @@ class CV_EXPORTS_W TrackerNano : public Tracker
 protected:
     TrackerNano();  // use ::create()
 public:
-    virtual ~TrackerNano() CV_OVERRIDE;
+    ~TrackerNano() CV_OVERRIDE;
 
     struct CV_EXPORTS_W_SIMPLE Params
     {
@@ -939,7 +940,7 @@ class CV_EXPORTS_W TrackerVit : public Tracker
 protected:
     TrackerVit();  // use ::create()
 public:
-    virtual ~TrackerVit() CV_OVERRIDE;
+    ~TrackerVit() CV_OVERRIDE;
 
     struct CV_EXPORTS_W_SIMPLE Params
     {

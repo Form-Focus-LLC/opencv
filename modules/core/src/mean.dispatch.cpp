@@ -9,6 +9,7 @@
 
 #include "mean.simd.hpp"
 #include "mean.simd_declarations.hpp" // defines CV_CPU_DISPATCH_MODES_ALL=AVX2,...,BASELINE based on CMakeLists.txt content
+#include "opencv2/core/opencl/ocl_defs.hpp"
 
 
 namespace cv {

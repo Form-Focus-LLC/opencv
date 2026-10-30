@@ -163,6 +163,14 @@ void TrackerMILModel::modelUpdateImpl()
     }
 }
 
+void TrackerMILModel::commitVerifiedState(const Ptr<TrackerTargetState>& state)
+{
+    const size_t limit = maxCMLength > 1 ? static_cast<size_t>(maxCMLength) : 10;
+    if (trajectory.size() >= limit)
+        trajectory.erase(trajectory.begin(), trajectory.begin() + trajectory.size() / 2);
+    setLastTargetState(state);
+}
+
 void TrackerMILModel::setMode(int trainingMode, const std::vector<Mat>& samples)
 {
     currentSample.clear();

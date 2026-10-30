@@ -171,7 +171,7 @@ width, height, orientation, etc.
 class CV_EXPORTS TrackerTargetState
 {
 public:
-    virtual ~TrackerTargetState() {}
+    virtual ~TrackerTargetState() = default;
     /** @brief Get the position
     * @return The position
     */
@@ -349,7 +349,7 @@ protected:
 class CV_EXPORTS TrackerSamplerCSC : public TrackerSamplerAlgorithm
 {
 public:
-    ~TrackerSamplerCSC();
+    ~TrackerSamplerCSC() override;
 
     enum MODE
     {
@@ -374,7 +374,7 @@ public:
     /** @brief Constructor
     @param parameters TrackerSamplerCSC parameters TrackerSamplerCSC::Params
     */
-    TrackerSamplerCSC(const TrackerSamplerCSC::Params& parameters = TrackerSamplerCSC::Params());
+    TrackerSamplerCSC(const Params& parameters = Params());
 
     /** @brief Set the sampling mode of TrackerSamplerCSC
     @param samplingMode The sampling mode

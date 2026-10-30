@@ -67,12 +67,16 @@ public:
     */
     void setCurrentConfidenceMap(ConfidenceMap& confidenceMap);
 
+    // Borrowed only while this estimator is exclusively owned by the current
+    // native update; the next estimate overwrites these raw MIL log scores.
+    const std::vector<float>& diagnosticClassificationScores() const { return probabilities; }
+
 protected:
     Ptr<TrackerTargetState> estimateImpl(const std::vector<ConfidenceMap>& confidenceMaps) CV_OVERRIDE;
     void updateImpl(std::vector<ConfidenceMap>& confidenceMaps) CV_OVERRIDE;
 
 private:
-    uint max_idx(const std::vector<float>& v);
+    static uint max_idx(const std::vector<float>& v);
     void prepareData(const ConfidenceMap& confidenceMap, Mat& positive, Mat& negative);
 
     ClfMilBoost boostMILModel;

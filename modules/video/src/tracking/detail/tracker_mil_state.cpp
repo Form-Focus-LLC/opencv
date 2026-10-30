@@ -80,7 +80,7 @@ Ptr<TrackerTargetState> TrackerStateEstimatorMILBoosting::estimateImpl(const std
 
     boostMILModel.classify(positiveStates, probabilities);
 
-    int bestind = max_idx(probabilities);
+    const int bestind = max_idx(probabilities);
     //float resp = prob[bestind];
 
     return currentConfidenceMap.at(bestind).first;
@@ -115,10 +115,10 @@ void TrackerStateEstimatorMILBoosting::prepareData(const ConfidenceMap& confiden
     int posCounter = 0;
     int negCounter = 0;
 
-    for (size_t i = 0; i < confidenceMap.size(); i++)
+    for (const auto & i : confidenceMap)
     {
         // Borrowed pointer: the map keeps the state alive during this call.
-        const TrackerMILTargetState* currentTargetState = static_cast<const TrackerMILTargetState*>(confidenceMap.at(i).first.get());
+        const auto* currentTargetState = dynamic_cast<const TrackerMILTargetState*>(i.first.get());
         CV_DbgAssert(currentTargetState);
         if (currentTargetState->isTargetFg())
             posCounter++;
@@ -134,9 +134,9 @@ void TrackerStateEstimatorMILBoosting::prepareData(const ConfidenceMap& confiden
 
     int pc = 0;
     int nc = 0;
-    for (size_t i = 0; i < confidenceMap.size(); i++)
+    for (const auto & i : confidenceMap)
     {
-        const TrackerMILTargetState* currentTargetState = static_cast<const TrackerMILTargetState*>(confidenceMap.at(i).first.get());
+        const auto* currentTargetState = dynamic_cast<const TrackerMILTargetState*>(i.first.get());
         Mat stateFeatures = currentTargetState->getFeatures();
 
         if (currentTargetState->isTargetFg())
