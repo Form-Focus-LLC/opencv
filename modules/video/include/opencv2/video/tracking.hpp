@@ -789,6 +789,12 @@ public:
     // Java bindings require class-qualified nested types and default values.
     Ptr<TrackerMIL> create(const TrackerMIL::Params &parameters = TrackerMIL::Params());
 
+    /** @brief Update using the current image's monotonic timestamp in seconds.
+     * Non-advancing timestamps return false without training. Reinitialize after
+     * a seek. The legacy update method remains available with per-update timing.
+     */
+    CV_WRAP virtual bool updateWithTimestamp(InputArray image, CV_OUT Rect& boundingBox, double imageTimeSeconds);
+
     //void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
     //bool update(InputArray image, CV_OUT Rect& boundingBox) CV_OVERRIDE;
 };

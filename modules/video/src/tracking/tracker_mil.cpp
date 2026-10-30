@@ -64,11 +64,11 @@ namespace {
         Size inputSize;
         double localScore[2], localSecond[2], proposalScore[2];
         double seedProposed, seedBest, seedAccepted, acceptedScore;
-        double recoveryScore[2], recoverySecond[2], recoveryMovement, recoveryAllowance;
+        double recoveryScore[4], recoverySecond[4], recoveryMovement, recoveryAllowance;
         double milBest, milSecond;
         size_t milCandidates, milNonfinite;
         float radius;
-        int localSearched[2], recoverySearched[2], localAttempt, recoveryReference;
+        int localSearched[2], recoverySearched[4], localAttempt, recoveryReference;
         int weakBefore, weakAfter, lostBefore, lostAfter, confirmsBefore, confirmsAfter;
         int agreementsBefore, agreementsAfter;
         bool suspectBefore, suspectAfter;
@@ -78,6 +78,12 @@ namespace {
         double guardProposed, guardCandidate, anchorScore, anchorBest;
         Point anchorOffset;
         bool guardVeto, anchorDisagrees, historyUpdated;
+        double imageTime, motionInterval, motionSpeed, motionUncertainty, detectionRadius;
+        Point2f motionDirection;
+        bool timed, motionReliable;
+        double fallbackScores[3];
+        double fallbackBest, fallbackSecond;
+        int fallbackReference;
     };
 
     void emitMILTrace(const MILTrace& t)
@@ -88,7 +94,7 @@ namespace {
         const unsigned long long endNs = milTraceTimeNs();
         char line[3072];
         std::snprintf(line, sizeof(line),
-            "v=3 tracker=%llu generation=%llu update=%llu event=%s start_ns=%llu end_ns=%llu "
+            "v=4 tracker=%llu generation=%llu update=%llu event=%s start_ns=%llu end_ns=%llu "
             "found=%d reason=%s phase=%s input=%d,%d radius=%.3f "
             "before=%d,%d,%d,%d proposed=%d,%d,%d,%d accepted=%d,%d,%d,%d output=%d,%d,%d,%d "
             "mil_best=%.6f mil_second=%.6f mil_candidates=%zu mil_nonfinite=%zu local_attempt=%d proposal_kept=%d "
@@ -103,7 +109,11 @@ namespace {
             "trusted_before=%d,%d,%d,%d trusted_after=%d,%d,%d,%d provisional=%d,%d,%d,%d "
             "protected_refs=%d protected_streak=%d guard_ref=%d guard_proposed=%.6f guard_candidate=%.6f guard_veto=%d "
             "anchor_ref=%d anchor_score=%.6f anchor_best=%.6f anchor_offset=%d,%d anchor_disagrees=%d "
-            "history_updated=%d history_slot=%d",
+            "history_updated=%d history_slot=%d "
+            "image_time=%.9f timed=%d motion_dt=%.6f motion_speed=%.3f motion_uncertainty=%.3f "
+            "detection_radius=%.3f motion_direction=%.3f,%.3f motion_reliable=%d "
+            "fallback_ref=%d fallback_scores=%.6f,%.6f,%.6f fallback_best=%.6f fallback_second=%.6f "
+            "r2_searched=%d r2_best=%.6f r2_second=%.6f r3_searched=%d r3_best=%.6f r3_second=%.6f",
             t.tracker, t.generation, t.update, t.event, t.startNs, endNs,
             t.found, t.reason, t.phase, t.inputSize.width, t.inputSize.height, t.radius,
             t.before.x, t.before.y, t.before.width, t.before.height,
@@ -130,7 +140,13 @@ namespace {
             t.provisional.x, t.provisional.y, t.provisional.width, t.provisional.height,
             t.protectedCount, t.protectedStreak, t.guardReference, t.guardProposed, t.guardCandidate, t.guardVeto,
             t.anchorReference, t.anchorScore, t.anchorBest, t.anchorOffset.x, t.anchorOffset.y,
-            t.anchorDisagrees, t.historyUpdated, t.historySlot);
+            t.anchorDisagrees, t.historyUpdated, t.historySlot,
+            t.imageTime, t.timed, t.motionInterval, t.motionSpeed, t.motionUncertainty,
+            t.detectionRadius, t.motionDirection.x, t.motionDirection.y, t.motionReliable,
+            t.fallbackReference, t.fallbackScores[0], t.fallbackScores[1], t.fallbackScores[2],
+            t.fallbackBest, t.fallbackSecond,
+            t.recoverySearched[2], t.recoveryScore[2], t.recoverySecond[2],
+            t.recoverySearched[3], t.recoveryScore[3], t.recoverySecond[3]);
 #ifdef __ANDROID__
         __android_log_write(ANDROID_LOG_DEBUG, "FormFocusMIL", line);
 #else
@@ -173,6 +189,100 @@ namespace {
         return proposed >= .15 && proposed > corrected + .02;
     }
 
+    // Per-tracker image-clock motion. Predictions only choose candidate coverage;
+    // they never become observations or authorize appearance learning.
+    class MILMotion
+    {
+    public:
+        void reset() { *this = MILMotion(); }
+        void forgetVelocity()
+        {
+            velocity = direction = Point2f();
+            uncertainty = radius = 0;
+            observed = false;
+            misses = 0;
+        }
+
+        bool begin(const double time, const bool timed, const double base, MILTrace* trace)
+        {
+            if (started && timed == usesTime && time <= currentTime)
+                return false;
+            if (started && timed != usesTime)
+                reset();
+            interval = started ? time - currentTime : (timed ? 1. / 30. : 1.);
+            currentTime = time;
+            usesTime = timed;
+            started = true;
+            const double maxAge = timed ? .5 : 10.;
+            if (interval > maxAge || (observed && currentTime - observedTime > maxAge))
+            {
+                velocity = Point2f();
+                uncertainty = 0;
+                observed = false;
+            }
+            const double speed = norm(velocity);
+            const double cap = std::max(base, std::min(2. * base, 50.));
+            // Ordinary small motion already fits the base disk. Spend extra
+            // candidates only after predicted displacement/uncertainty uses a
+            // quarter of that margin, or reliable observations are missing.
+            const double extra = std::max(0., (speed + uncertainty) * interval - base * .25);
+            const double desired = std::min(cap, base + extra + std::min(misses, 4) * 2.);
+            // Expand immediately, contract by no more than 2 pixels per update.
+            radius = std::max(desired, std::max(base, radius - 2.));
+            direction = misses >= 2 ? Point2f() : velocity;
+            if (trace)
+            {
+                trace->imageTime = time;
+                trace->timed = timed;
+                trace->motionInterval = interval;
+                trace->motionSpeed = speed;
+                trace->motionUncertainty = uncertainty;
+                trace->detectionRadius = radius;
+                trace->motionDirection = direction;
+            }
+            // Until an actual observation succeeds, count this call as uncertain.
+            misses = std::min(misses + 1, 4);
+            return true;
+        }
+
+        void observe(const Rect& box, const bool reliable)
+        {
+            if (!reliable)
+                return;
+            const Point2f point(static_cast<float>(box.x), static_cast<float>(box.y));
+            if (observed)
+            {
+                const double dt = currentTime - observedTime;
+                if (dt >= (usesTime ? 1e-6 : 1.))
+                {
+                    const Point2f measured = (point - lastPoint) * static_cast<float>(1. / dt);
+                    // Uncertainty reacts to reversal/acceleration; signed velocity
+                    // filters localization noise without locking a direction.
+                    uncertainty = .5 * uncertainty + .5 * norm(measured - velocity);
+                    velocity = velocity * .4f + measured * .6f;
+                }
+                else
+                {
+                    velocity = Point2f();
+                    uncertainty = 0;
+                }
+            }
+            lastPoint = point;
+            observedTime = currentTime;
+            observed = true;
+            misses = 0;
+        }
+
+        double radius = 0;
+        Point2f direction;
+
+    private:
+        Point2f velocity, lastPoint;
+        double currentTime = 0, observedTime = 0, interval = 0, uncertainty = 0;
+        bool started = false, usesTime = false, observed = false;
+        int misses = 0;
+    };
+
     // Native identity verifier. The immutable seed defines the selected framing;
     // a recently verified patch tolerates modest appearance changes during local
     // tracking. Neither is updated while lost. All state belongs to one tracker.
@@ -196,6 +306,9 @@ namespace {
             suspect = false;
             historyCount = historyNext = historyGood = 0;
             historyEligible = historyNovel = false;
+            reliableMotion = false;
+            fallbackReference = -1;
+            recoverySecondary = 1;
             // Two bounded, owning buffers. No image allocation on promotion.
             for (int i = 0; i < 2; ++i)
                 history[i].create(seed.size(), seed.type());
@@ -207,6 +320,8 @@ namespace {
             meanStdDev(smallSeed, mean, deviation);
             smallMean = mean[0];
             smallEnergy = deviation[0] * deviation[0] * smallSeed.total();
+            for (int i = 0; i < 2; ++i)
+                smallHistory[i].create(smallSeed.size(), smallSeed.type());
         }
 
         void prepare(const Mat& image)
@@ -225,6 +340,7 @@ namespace {
         bool lost() const { return lostFrames != 0; }
         bool sameSize(const Mat& image) const { return image.size() == frameSize; }
         const Rect& lastTrusted() const { return trusted; }
+        bool motionReliable() const { return reliableMotion; }
 
         void traceState(MILTrace& trace, const bool before) const
         {
@@ -264,8 +380,10 @@ namespace {
                                                                  proposed.tl(), recentMean, recentEnergy) : -1.;
             double seedProposed = -1.;
             bool seedScored = false;
+            bool triedProtected = false;
             train = false;
             historyEligible = historyNovel = false;
+            reliableMotion = false;
             for (int attempt = 0; attempt < 2; ++attempt)
             {
                 double best = -1, second = -1;
@@ -284,7 +402,17 @@ namespace {
                         trace->localBest[attempt] = peak;
                 }
                 if (!located || best < (attempt == 0 ? .45 : .65))
+                {
+                    // Try a bounded protected appearance before the expensive
+                    // fallback around an increasingly old trusted position.
+                    if (attempt == 0 && validProposal)
+                    {
+                        triedProtected = true;
+                        if (verifyProtectedProposal(proposed, fineRadius, refined, train, trace))
+                            return true;
+                    }
                     continue;
+                }
                 const double correction = norm(peak.tl() - proposed.tl());
                 const bool needsSeed = !validProposal || peak != proposed;
                 double seedBest = -1.;
@@ -326,6 +454,12 @@ namespace {
                 else if (suspect)
                     agreements = std::min(agreements + 1, 3);
                 train = !suspect || agreements >= 3;
+                // A strong, unambiguous seed-supported correction is an observed
+                // location even while classifier disagreement keeps learning
+                // frozen. Do not starve motion of those verified measurements.
+                reliableMotion = (!choice.disagreement && !anchorDisagrees && acceptedScore >= .65) ||
+                    (!choice.keepProposal && choice.disagreement && seedBest >= .80 && best - second >= .10);
+                fallbackReference = -1;
                 if (trace)
                 {
                     trace->localAttempt = attempt;
@@ -337,6 +471,8 @@ namespace {
                 }
                 return true;
             }
+            if (!triedProtected && validProposal && verifyProtectedProposal(proposed, fineRadius, refined, train, trace))
+                return true;
             suspendLearning();
             weakFrames = std::min(weakFrames + 1, 3);
             return false;
@@ -347,6 +483,7 @@ namespace {
             suspect = true;
             agreements = historyGood = 0;
             historyEligible = historyNovel = false;
+            fallbackReference = -1;
         }
 
         // Called only after classifier training succeeds, using the same prepared
@@ -365,6 +502,10 @@ namespace {
                     meanStdDev(history[historyNext], mean, deviation);
                     historyMean[historyNext] = mean[0];
                     historyEnergy[historyNext] = deviation[0] * deviation[0] * seed.total();
+                    resize(history[historyNext], smallHistory[historyNext], smallSeed.size(), 0, 0, INTER_AREA);
+                    meanStdDev(smallHistory[historyNext], mean, deviation);
+                    smallHistoryMean[historyNext] = mean[0];
+                    smallHistoryEnergy[historyNext] = deviation[0] * deviation[0] * smallSeed.total();
                     if (trace)
                     {
                         trace->historyUpdated = true;
@@ -415,18 +556,28 @@ namespace {
                 smallRecentMean = mean[0];
                 smallRecentEnergy = deviation[0] * deviation[0] * smallRecent.total();
             }
+            if (lostFrames == 1)
+            {
+                // Preserve seed/recent priority and its recovery latency. Only
+                // two references are searched per call. Failed global attempts
+                // rotate the secondary; successful confirmations keep it pinned.
+                recoverySecondary = !recentDistinct && historyCount ? 2 : 1;
+            }
             Rect candidate;
             bool found = false;
-            for (int referenceIndex = 0; referenceIndex < (recentDistinct ? 2 : 1); ++referenceIndex)
+            for (int attempt = 0; attempt < (recentDistinct || historyCount ? 2 : 1); ++attempt)
             {
+                const int referenceIndex = attempt == 0 ? 0 : recoverySecondary;
                 double best = -1, second = -1;
                 const bool original = referenceIndex == 0;
-                const bool located = searchRecoveryReference(original ? seed : recent,
-                                             original ? smallSeed : smallRecent,
-                                             original ? seedMean : recentMean,
-                                             original ? seedEnergy : recentEnergy,
-                                             original ? smallMean : smallRecentMean,
-                                             original ? smallEnergy : smallRecentEnergy,
+                const int h = referenceIndex - 2;
+                const bool retained = h >= 0;
+                const bool located = searchRecoveryReference(retained ? history[h] : (original ? seed : recent),
+                                             retained ? smallHistory[h] : (original ? smallSeed : smallRecent),
+                                             retained ? historyMean[h] : (original ? seedMean : recentMean),
+                                             retained ? historyEnergy[h] : (original ? seedEnergy : recentEnergy),
+                                             retained ? smallHistoryMean[h] : (original ? smallMean : smallRecentMean),
+                                             retained ? smallHistoryEnergy[h] : (original ? smallEnergy : smallRecentEnergy),
                                              radius, candidate, best, second);
                 if (trace)
                 {
@@ -454,6 +605,12 @@ namespace {
             if (!found)
             {
                 confirmations = 0;
+                if (lostFrames > 2 && historyCount)
+                {
+                    recoverySecondary = recoverySecondary % (historyCount + 1) + 1;
+                    if (!recentDistinct && recoverySecondary == 1)
+                        recoverySecondary = 2;
+                }
                 return false;
             }
             const double movement = norm(candidate.tl() - pending.tl());
@@ -484,9 +641,67 @@ namespace {
             lostFrames = confirmations = weakFrames = agreements = historyGood = 0;
             suspect = false;
             historyEligible = historyNovel = false;
+            reliableMotion = false;
+            fallbackReference = -1;
         }
 
     private:
+        bool verifyProtectedProposal(const Rect& proposed, const int radius, Rect& refined, bool& train, MILTrace* trace)
+        {
+            int reference = -1;
+            double best = -1.;
+            for (int i = 0; i <= historyCount; ++i)
+            {
+                const double score = protectedScore(i, proposed.tl());
+                if (trace) trace->fallbackScores[i] = score;
+                if (score > best) { best = score; reference = i; }
+            }
+            if (trace) trace->fallbackReference = reference;
+            if (best < .55)
+                return false;
+            Rect peak;
+            double nearby = -1., second = -1.;
+            const bool located = search(plane, reference == 0 ? seed : history[reference - 1],
+                proposed, radius, peak, nearby, second,
+                reference == 0 ? seedMean : historyMean[reference - 1],
+                reference == 0 ? seedEnergy : historyEnergy[reference - 1]);
+            if (trace)
+            {
+                trace->fallbackBest = nearby;
+                trace->fallbackSecond = second;
+            }
+            // Rescue the existing MIL measurement only; do not jump to a new
+            // template peak or let a weakly framed match establish identity.
+            if (!located || nearby > best + .08 || nearby - second < .10)
+                return false;
+            const bool disagrees = learningDisagrees(proposed, trace);
+            const bool strong = best >= .70 && !disagrees;
+            if (!suspect || fallbackReference != reference)
+                agreements = 0;
+            suspect = true;
+            fallbackReference = reference;
+            agreements = strong ? std::min(agreements + 1, 3) : 0;
+            train = agreements >= 3;
+            if (!train)
+            {
+                historyGood = 0;
+                historyEligible = historyNovel = false;
+            }
+            reliableMotion = best >= .65 && !disagrees;
+            refined = provisional = proposed;
+            weakFrames = 0;
+            if (trace)
+            {
+                trace->localDecision = "protected_fallback";
+                trace->proposalKept = true;
+                trace->accepted = proposed;
+                trace->acceptedScore = scoreAt(plane, recent, sums, squares, proposed.tl(), recentMean, recentEnergy);
+                trace->seedAccepted = trace->fallbackScores[0];
+                trace->trainRequested = train;
+            }
+            return true;
+        }
+
         double protectedScore(const int reference, const Point point) const
         {
             return reference == 0 ? scoreAt(plane, seed, sums, squares, point, seedMean, seedEnergy) :
@@ -699,7 +914,15 @@ namespace {
         {
             const Rect box(point, reference.size());
             const double total = areaSum(sumImage, box);
-            const double variance = std::max(0., areaSum(squareImage, box) - total * total / reference.total());
+            const double squared = areaSum(squareImage, box);
+            const double variance = std::max(0., squared - total * total / reference.total());
+            // Integral/dot cancellation on a uniform float region can leave a
+            // tiny positive variance and an apparent NCC of 1. Reject numerical
+            // noise relative to signal energy before normalization. In 8-bit
+            // image units this floor is far below one level of real contrast.
+            if (variance <= std::max(1e-12, squared * 1e-10) ||
+                energy <= std::max(1e-12, (energy + mean * mean * reference.total()) * 1e-10))
+                return -1.;
             const double denominator = std::sqrt(variance * energy);
             if (denominator <= 1e-12)
                 return -1.;
@@ -748,9 +971,13 @@ namespace {
 
         Mat plane, channel, seed, recent, smallSeed, smallRecent, smallPlane;
         Mat history[2];
+        Mat smallHistory[2];
+        double smallHistoryMean[2] = {}, smallHistoryEnergy[2] = {};
         double historyMean[2] = {}, historyEnergy[2] = {};
         int historyCount = 0, historyNext = 0, historyGood = 0;
         bool historyEligible = false, historyNovel = false;
+        bool reliableMotion = false;
+        int fallbackReference = -1, recoverySecondary = 1;
         Mat scores, coarseScores, sums, squares, smallSums, smallSquares;
         double seedMean = 0, seedEnergy = 0, recentMean = 0, recentEnergy = 0;
         double smallMean = 0, smallEnergy = 0;
@@ -790,12 +1017,20 @@ namespace {
             trace_.before = trace_.output = box;
             trace_.localAttempt = trace_.recoveryReference = -1;
             trace_.guardReference = trace_.anchorReference = trace_.historySlot = -1;
+            trace_.fallbackReference = -1;
             const double missing = std::numeric_limits<double>::quiet_NaN();
             trace_.seedProposed = trace_.seedBest = trace_.seedAccepted = trace_.acceptedScore = missing;
             trace_.milBest = trace_.milSecond = missing;
             trace_.recoveryMovement = trace_.recoveryAllowance = missing;
             trace_.correctionDistance = trace_.correctionLimit = missing;
             trace_.guardProposed = trace_.guardCandidate = trace_.anchorScore = trace_.anchorBest = missing;
+            trace_.imageTime = trace_.motionInterval = trace_.motionSpeed = trace_.motionUncertainty = missing;
+            trace_.fallbackBest = trace_.fallbackSecond = missing;
+            trace_.detectionRadius = radius;
+            for (int i = 0; i < 3; ++i)
+                trace_.fallbackScores[i] = missing;
+            for (int i = 0; i < 4; ++i)
+                trace_.recoveryScore[i] = trace_.recoverySecond[i] = missing;
             for (int i = 0; i < 2; ++i)
             {
                 trace_.localScore[i] = trace_.localSecond[i] = trace_.proposalScore[i] = missing;
@@ -846,6 +1081,7 @@ namespace {
 
         void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
         bool update(InputArray image, Rect& boundingBox) CV_OVERRIDE;
+        bool updateWithTimestamp(InputArray image, Rect& boundingBox, double imageTimeSeconds) CV_OVERRIDE;
 
         void compute_integral(const Mat& img, Mat& ii_img);
 
@@ -859,6 +1095,8 @@ namespace {
         Mat acquireIntegral(int rows, int cols);
         bool recover(const Mat& input, Rect& boundingBox, MILTrace* trace = nullptr);
         MILRecovery recovery;
+        MILMotion motion;
+        bool updateFrame(InputArray image, Rect& boundingBox, double imageTime, bool timed);
         const unsigned long long traceId = nextMILTraceId.fetch_add(1, std::memory_order_relaxed);
         unsigned long long traceGeneration = 0;
         unsigned long long traceUpdate = 0;
@@ -998,6 +1236,7 @@ void TrackerMILImpl::init(InputArray image, const Rect& boundingBox)
     // Failure after initialization starts invalidates the tracker. The Java
     // boundary propagates cv::Exception to the manager's drained rebuild path.
     model.release();
+    motion.reset();
     if (trace)
     {
         trace->phase = "initialize";
@@ -1118,6 +1357,7 @@ bool TrackerMILImpl::recover(const Mat& input, Rect& boundingBox, MILTrace* trac
     posResponse.swap(fresh.posResponse);
     detectionMap.swap(fresh.detectionMap);
     recovery.recovered(verified);
+    motion.forgetVelocity(); // Preserve the image watermark across reacquisition.
     if (trace)
     {
         trace->recentUpdated = true;
@@ -1130,15 +1370,28 @@ bool TrackerMILImpl::recover(const Mat& input, Rect& boundingBox, MILTrace* trac
 
 bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
 {
+    return updateFrame(image, boundingBox, static_cast<double>(traceUpdate + 1), false);
+}
+
+bool TrackerMILImpl::updateWithTimestamp(InputArray image, Rect& boundingBox, const double imageTimeSeconds)
+{
+    return updateFrame(image, boundingBox, imageTimeSeconds, true);
+}
+
+bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const double imageTime, const bool timed)
+{
     MILTraceScope traceScope(traceId, traceGeneration, ++traceUpdate, "update", params.samplerSearchWinSize, boundingBox, recovery);
     MILTrace* trace = traceScope.get();
     CV_Assert(model && sampler && featureSet);
+    CV_Assert(std::isfinite(imageTime) && imageTime >= 0);
     const Mat input = image.getMat();
     if (trace)
         trace->inputSize = input.size();
     CV_Assert(!input.empty() && input.dims == 2 && (input.depth() == CV_8U || input.depth() == CV_32F));
     if (recovery.enabled() && !recovery.sameSize(input))
         return traceScope.finish(false, "frame_size_changed", boundingBox);
+    if (!motion.begin(imageTime, timed, params.samplerSearchWinSize, trace))
+        return traceScope.finish(false, "non_advancing_image_time", boundingBox);
     if (recovery.enabled())
     {
         if (trace)
@@ -1173,6 +1426,8 @@ bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
     CV_Assert(!samplers.empty());
     CV_Assert(samplers[0]);
     samplers[0].staticCast<TrackerSamplerCSC>()->setMode(TrackerSamplerCSC::MODE_DETECT);
+    samplers[0].staticCast<TrackerSamplerCSC>()->setDetectionSearch(
+        static_cast<float>(motion.radius), motion.direction);
     sampler->sampling(intImage, lastBoundingBox);
     // Borrowed: valid until the next sampler->sampling() call below, and only
     // used before it (the model takes its own copy in setMode()).
@@ -1253,7 +1508,11 @@ bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
         trace->trainRequested = train;
     }
     if (!train)
+    {
+        motion.observe(candidate, recovery.motionReliable());
+        if (trace) trace->motionReliable = recovery.motionReliable();
         return traceScope.finish(true, "accepted_without_learning", boundingBox);
+    }
 
     if (trace)
         trace->phase = "classifier_train";
@@ -1297,6 +1556,8 @@ bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
         trace->classifierTrained = true;
     if (recovery.enabled())
         recovery.learned(candidate, trace);
+    motion.observe(candidate, recovery.motionReliable());
+    if (trace) trace->motionReliable = recovery.motionReliable();
 
     posSamples.clear();
     posResponse.clear();
@@ -1304,6 +1565,12 @@ bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
 }
 
 }}  // namespace tracking::impl
+
+bool TrackerMIL::updateWithTimestamp(InputArray image, Rect& boundingBox, double imageTimeSeconds)
+{
+    CV_Assert(std::isfinite(imageTimeSeconds) && imageTimeSeconds >= 0);
+    return update(image, boundingBox);
+}
 
 TrackerMIL::Params::Params()
 {

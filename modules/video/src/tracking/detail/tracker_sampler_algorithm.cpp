@@ -93,6 +93,10 @@ bool TrackerSamplerCSC::sampling(const Mat& image, const Rect& boundingBox, std:
 {
     CV_Assert(!image.empty());
 
+    // Allocate headers during initialization, then retain them across updates.
+    if (mode == MODE_INIT_POS && sample.capacity() < 4096)
+        sample.reserve(4096);
+
     float inrad = 0;
     float outrad = 0;
     int maxnum = 0;
@@ -122,6 +126,49 @@ bool TrackerSamplerCSC::sampling(const Mat& image, const Rect& boundingBox, std:
         sampleImageInto(rng, image, boundingBox.x, boundingBox.y, boundingBox.width, boundingBox.height, inrad, outrad, maxnum, sample);
         break;
     case MODE_DETECT:
+        if (params.searchWinSize <= 25 && detectionRadius > params.searchWinSize)
+        {
+            // Dense base disk plus a two-pixel outer grid. Even the full 50px
+            // disk fits below 4096 candidates. Elliptical expansion follows the
+            // motion axis in BOTH directions so a repetition can reverse.
+            sample.clear();
+            if (boundingBox.width <= 0 || boundingBox.height <= 0 || boundingBox.x < 0 || boundingBox.y < 0 ||
+                boundingBox.width >= image.cols - 1 || boundingBox.height >= image.rows - 1 ||
+                boundingBox.x > image.cols - boundingBox.width || boundingBox.y > image.rows - boundingBox.height)
+                break;
+            const double base = params.searchWinSize, radius = detectionRadius;
+            const double length = norm(detectionDirection);
+            const double ux = length > 1e-6 ? detectionDirection.x / length : 0.;
+            const double uy = length > 1e-6 ? detectionDirection.y / length : 0.;
+            const int edge = cvCeil(radius);
+            const int right = std::min(image.cols - boundingBox.width - 2, boundingBox.x + edge);
+            const int bottom = std::min(image.rows - boundingBox.height - 2, boundingBox.y + edge);
+            for (int y = std::max(0, boundingBox.y - edge); y <= bottom; ++y)
+                for (int x = std::max(0, boundingBox.x - edge); x <= right; ++x)
+                {
+                    const int dx = x - boundingBox.x, dy = y - boundingBox.y;
+                    // Preserve the legacy dense sampler's RNG consumption, so
+                    // merely widening detection does not randomize the later
+                    // positive/negative training samples differently.
+                    if (std::abs(dx) <= static_cast<int>(base) && std::abs(dy) <= static_cast<int>(base))
+                        (void)rng.uniform(0.f, 1.f);
+                    const double distance = double(dx) * dx + double(dy) * dy;
+                    const bool inner = distance < base * base;
+                    if (!inner)
+                    {
+                        if (dx % 2 || dy % 2 || distance >= radius * radius)
+                            continue;
+                        const double along = dx * ux + dy * uy;
+                        const double across = dy * ux - dx * uy;
+                        if (length > 1e-6 && along * along / (radius * radius) +
+                            across * across / (base * base) >= 1.)
+                            continue;
+                    }
+                    CV_Assert(sample.size() < 4096);
+                    sample.emplace_back(image, Rect(x, y, boundingBox.width, boundingBox.height));
+                }
+            break;
+        }
         inrad = params.searchWinSize;
         sampleImageInto(rng, image, boundingBox.x, boundingBox.y, boundingBox.width, boundingBox.height, inrad, 0, 1000000, sample);
         break;
@@ -136,6 +183,14 @@ bool TrackerSamplerCSC::sampling(const Mat& image, const Rect& boundingBox, std:
 void TrackerSamplerCSC::setMode(int samplingMode)
 {
     mode = samplingMode;
+}
+
+void TrackerSamplerCSC::setDetectionSearch(const float radius, const Point2f direction)
+{
+    CV_Assert(std::isfinite(radius) && radius > 0 &&
+              std::isfinite(direction.x) && std::isfinite(direction.y));
+    detectionRadius = std::max(params.searchWinSize, std::min(radius, 50.f));
+    detectionDirection = direction;
 }
 
 std::vector<Mat> TrackerSamplerCSC::sampleImage(const Mat& img, int x, int y, int w, int h, float inrad, float outrad, int maxnum)

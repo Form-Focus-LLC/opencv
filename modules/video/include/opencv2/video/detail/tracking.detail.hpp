@@ -389,12 +389,18 @@ public:
     */
     void setMode(int samplingMode);
 
+    // Detection-only expansion; never changes positive/negative training radii.
+    void setDetectionSearch(float radius, Point2f direction);
+
     bool sampling(const Mat& image, const Rect& boundingBox, std::vector<Mat>& sample) CV_OVERRIDE;
 
 private:
     Params params;
     int mode;
     RNG rng;
+
+    float detectionRadius = 0;
+    Point2f detectionDirection;
 
     std::vector<Mat> sampleImage(const Mat& img, int x, int y, int w, int h, float inrad, float outrad = 0, int maxnum = 1000000);
 };
