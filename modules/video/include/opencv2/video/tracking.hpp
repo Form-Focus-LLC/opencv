@@ -791,7 +791,11 @@ public:
 
     /** @brief Update using the current image's monotonic timestamp in seconds.
      * Non-advancing timestamps return false without training. Reinitialize after
-     * a seek. The legacy update method remains available with per-update timing.
+     * a seek. Successful output uses per-instance, output-only One Euro smoothing;
+     * classification, verification and learning retain raw coordinates. Three misses,
+     * reacquisition or a gap above 0.5 seconds resets smoothing. Output lag is capped
+     * at three working-image pixels per edge. Unsafe raw bounds pass through unchanged.
+     * The legacy update method retains raw output with per-update motion timing.
      */
     CV_WRAP virtual bool updateWithTimestamp(InputArray image, CV_OUT Rect& boundingBox, double imageTimeSeconds);
 
@@ -940,6 +944,11 @@ public:
  *  VIT tracker is much faster and extremely lightweight due to special model structure, the model file is about 767KB.
  *  Model download link: https://github.com/opencv/opencv_zoo/tree/main/models/object_tracking_vittrack
  *  Author: PengyuLiu, 1872918507@qq.com
+ *
+ *  Form Focus input contract: init/update accept full-frame CV_8UC3 BGR,
+ *  CV_32FC3 BGR, or CV_8UC4 Android RGBA (not BGRA). Alpha is ignored.
+ *  Target-relative crop/resize and model normalization are performed internally.
+ *  Calls on one tracker must be serialized; preprocessing storage is per instance.
  */
 class CV_EXPORTS_W TrackerVit : public Tracker
 {
@@ -976,6 +985,23 @@ public:
     Ptr<TrackerVit> create(const dnn::Net& model, Scalar meanvalue = Scalar(0.485, 0.456, 0.406),
                            Scalar stdvalue = Scalar(0.229, 0.224, 0.225), float tracking_score_threshold = 0.20f);
 #endif
+
+    /** @brief Update using explicit caller-owned temporal state and captured image time.
+     * temporalState is a preallocated 1x23 CV_64F Mat: schema=2, search x/y/width/height,
+     * last admitted seconds (-1 after reset), then 15 One Euro state values (zero
+     * after reset, except filter time at index 18 is -1), then original seed width
+     * and height at indices 21/22. Accepted geometry keeps the seed aspect ratio;
+     * expansion slows above 1.10x seed area and approaches a 1.25x ceiling.
+     * The bounded unsmoothed box drives the next search. The caller owns and hands
+     * this state between serialized detector resources. The native instance keeps
+     * its seed/template; this path never reads or updates legacy rect_last.
+     * Successful outputs are smoothed with at most three working-image pixels of
+     * edge lag. Raw search state stays unsmoothed. Three misses, a gap over 0.5s,
+     * or unsafe geometry reset smoothing. Non-advancing image times return false.
+     * On exceptions the caller must invalidate the state/model generation.
+     */
+    CV_WRAP virtual bool updateWithState(InputArray image, InputOutputArray temporalState,
+                                        CV_OUT Rect& boundingBox, double imageTimeSeconds) = 0;
 
     /** @brief Return tracking score
     */

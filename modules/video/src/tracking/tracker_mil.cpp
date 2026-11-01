@@ -4,6 +4,7 @@
 
 #include "../precomp.hpp"
 #include "detail/tracker_mil_model.hpp"
+#include "detail/tracker_box_smoothing.hpp"
 
 #include "detail/tracker_feature_haar.impl.hpp"
 
@@ -695,7 +696,15 @@ namespace {
                 trace->localDecision = "protected_fallback";
                 trace->proposalKept = true;
                 trace->accepted = proposed;
-                trace->acceptedScore = scoreAt(plane, recent, sums, squares, proposed.tl(), recentMean, recentEnergy);
+                trace->acceptedScore = scoreAt(
+                    plane,
+                    recent,
+                    sums,
+                    squares,
+                    proposed.tl(),
+                    recentMean,
+                    recentEnergy
+                    );
                 trace->seedAccepted = trace->fallbackScores[0];
                 trace->trainRequested = train;
             }
@@ -1073,6 +1082,7 @@ namespace {
     };
 }
 
+
 namespace {
     class TrackerMILImpl CV_FINAL : public TrackerMIL
     {
@@ -1096,6 +1106,7 @@ namespace {
         bool recover(const Mat& input, Rect& boundingBox, MILTrace* trace = nullptr);
         MILRecovery recovery;
         MILMotion motion;
+        cv::detail::TrackerBoxSmoothing outputSmoothing;
         bool updateFrame(InputArray image, Rect& boundingBox, double imageTime, bool timed);
         const unsigned long long traceId = nextMILTraceId.fetch_add(1, std::memory_order_relaxed);
         unsigned long long traceGeneration = 0;
@@ -1211,6 +1222,7 @@ void TrackerMILImpl::init(InputArray image, const Rect& boundingBox)
 {
     ++traceGeneration;
     traceUpdate = 0;
+    outputSmoothing.reset();
     MILTraceScope traceScope(traceId, traceGeneration, 0, "init", params.samplerSearchWinSize, boundingBox, recovery);
     MILTrace* trace = traceScope.get();
     const Mat input = image.getMat();
@@ -1357,6 +1369,7 @@ bool TrackerMILImpl::recover(const Mat& input, Rect& boundingBox, MILTrace* trac
     posResponse.swap(fresh.posResponse);
     detectionMap.swap(fresh.detectionMap);
     recovery.recovered(verified);
+    outputSmoothing.reset(); // A confirmed reacquisition must snap to its new location.
     motion.forgetVelocity(); // Preserve the image watermark across reacquisition.
     if (trace)
     {
@@ -1392,6 +1405,18 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
         return traceScope.finish(false, "frame_size_changed", boundingBox);
     if (!motion.begin(imageTime, timed, params.samplerSearchWinSize, trace))
         return traceScope.finish(false, "non_advancing_image_time", boundingBox);
+    // This boundary runs only for admitted image times. Trace accepted/proposed
+    // remain raw; trace output and JNI receive the filtered successful rectangle.
+    const auto finishResult = [&](bool found, const char* reason) -> bool
+    {
+        if (!timed)
+            outputSmoothing.reset(); // Legacy update has no captured-image clock.
+        else if (found)
+            boundingBox = outputSmoothing.apply(boundingBox, imageTime, input.size());
+        else
+            outputSmoothing.missed();
+        return traceScope.finish(found, reason, boundingBox);
+    };
     if (recovery.enabled())
     {
         if (trace)
@@ -1403,7 +1428,7 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
         if (recovery.lost())
         {
             const bool found = recover(input, boundingBox, trace);
-            return traceScope.finish(found, nullptr, boundingBox);
+            return finishResult(found, nullptr);
         }
     }
     if (trace)
@@ -1433,7 +1458,7 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     // used before it (the model takes its own copy in setMode()).
     const std::vector<Mat>& detectSamples = sampler->getSamples();
     if (detectSamples.empty())
-        return traceScope.finish(false, "no_detection_samples", boundingBox);
+        return finishResult(false, "no_detection_samples");
 
     //extract features from new samples
     featureSet->extraction(detectSamples);
@@ -1457,9 +1482,9 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     if (!currentState)
     {
         if (!recovery.enabled())
-            return traceScope.finish(false, "no_estimated_state", boundingBox);
+            return finishResult(false, "no_estimated_state");
         const bool found = recover(input, boundingBox, trace);
-        return traceScope.finish(found, nullptr, boundingBox);
+        return finishResult(found, nullptr);
     }
     Rect candidate(
         static_cast<int>(currentState->getTargetPosition().x),
@@ -1493,9 +1518,9 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
         if (!recovery.verify(candidate, params.samplerSearchWinSize, refined, train, trace))
         {
             if (!recovery.needsRecovery())
-                return traceScope.finish(false, "local_rejected", boundingBox);
+                return finishResult(false, "local_rejected");
             const bool found = recover(input, boundingBox, trace);
-            return traceScope.finish(found, nullptr, boundingBox);
+            return finishResult(found, nullptr);
         }
         candidate = refined;
         currentState->setTargetPosition(candidate.tl());
@@ -1511,7 +1536,7 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     {
         motion.observe(candidate, recovery.motionReliable());
         if (trace) trace->motionReliable = recovery.motionReliable();
-        return traceScope.finish(true, "accepted_without_learning", boundingBox);
+        return finishResult(true, "accepted_without_learning");
     }
 
     if (trace)
@@ -1532,7 +1557,7 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     {
         posSamples.clear();
         recovery.suspendLearning();
-        return traceScope.finish(false, "no_training_samples", boundingBox);
+        return finishResult(false, "no_training_samples");
     }
 
     //extract features
@@ -1561,7 +1586,7 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
 
     posSamples.clear();
     posResponse.clear();
-    return traceScope.finish(true, "accepted_and_trained", boundingBox);
+    return finishResult(true, "accepted_and_trained");
 }
 
 }}  // namespace tracking::impl
