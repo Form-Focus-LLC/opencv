@@ -16,15 +16,9 @@
 
 namespace cv {
 
-TrackerNano::TrackerNano()
-{
-    // nothing
-}
+TrackerNano::TrackerNano() = default;
+TrackerNano::~TrackerNano()= default;
 
-TrackerNano::~TrackerNano()
-{
-    // nothing
-}
 
 TrackerNano::Params::Params()
 {
@@ -50,21 +44,21 @@ static void softmax(const Mat& src, Mat& dst)
 
     exp(src, dst);
 
-    Mat sumVal = dst.row(0) + dst.row(1);
+    const Mat sumVal = dst.row(0) + dst.row(1);
     dst.row(0) = dst.row(0) / sumVal;
     dst.row(1) = dst.row(1) / sumVal;
 }
 
 static float sizeCal(float w, float h)
 {
-    float pad = (w + h) * 0.5f;
-    float sz2 = (w + pad) * (h + pad);
+    const float pad = (w + h) * 0.5f;
+    const float sz2 = (w + pad) * (h + pad);
     return sqrt(sz2);
 }
 
 static Mat sizeCal(const Mat& w, const Mat& h)
 {
-    Mat pad = (w + h) * 0.5;
+    const Mat pad = (w + h) * 0.5;
     Mat sz2 = (w + pad).mul((h + pad));
 
     cv::sqrt(sz2, sz2);
@@ -74,8 +68,8 @@ static Mat sizeCal(const Mat& w, const Mat& h)
 // Similar python code: r = np.maximum(r, 1. / r) # r is matrix
 static void elementReciprocalMax(Mat& srcDst)
 {
-    size_t totalV = srcDst.total();
-    float* ptr = srcDst.ptr<float>(0);
+    const size_t totalV = srcDst.total();
+    auto* ptr = srcDst.ptr<float>(0);
     for (size_t i = 0; i < totalV; i++)
     {
         float val = *(ptr + i);
@@ -83,81 +77,82 @@ static void elementReciprocalMax(Mat& srcDst)
     }
 }
 
-class TrackerNanoImpl : public TrackerNano
-{
-public:
-    TrackerNanoImpl(const TrackerNano::Params& parameters)
+namespace {
+    class TrackerNanoImpl : public TrackerNano
     {
-        backbone = dnn::readNet(parameters.backbone);
-        neckhead = dnn::readNet(parameters.neckhead);
+    public:
+        explicit TrackerNanoImpl(const TrackerNano::Params& parameters)
+        {
+            backbone = dnn::readNet(parameters.backbone);
+            neckhead = dnn::readNet(parameters.neckhead);
 
-        CV_Assert(!backbone.empty());
-        CV_Assert(!neckhead.empty());
+            CV_Assert(!backbone.empty());
+            CV_Assert(!neckhead.empty());
 
-        backbone.setPreferableBackend(parameters.backend);
-        backbone.setPreferableTarget(parameters.target);
-        neckhead.setPreferableBackend(parameters.backend);
-        neckhead.setPreferableTarget(parameters.target);
-    }
+            backbone.setPreferableBackend(parameters.backend);
+            backbone.setPreferableTarget(parameters.target);
+            neckhead.setPreferableBackend(parameters.backend);
+            neckhead.setPreferableTarget(parameters.target);
+        }
 
-    TrackerNanoImpl(const dnn::Net& _backbone, const dnn::Net& _neckhead)
-    {
-        CV_Assert(!_backbone.empty());
-        CV_Assert(!_neckhead.empty());
+        TrackerNanoImpl(const dnn::Net& _backbone, const dnn::Net& _neckhead) {
+            CV_Assert(!_backbone.empty());
+            CV_Assert(!_neckhead.empty());
 
-        backbone = _backbone;
-        neckhead = _neckhead;
-    }
+            backbone = _backbone;
+            neckhead = _neckhead;
+        }
 
-    void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
-    bool update(InputArray image, Rect& boundingBox) CV_OVERRIDE;
-    float getTrackingScore() CV_OVERRIDE;
+        void init(InputArray image_, const Rect& boundingBox_) CV_OVERRIDE;
+        bool update(InputArray image_, Rect& boundingBoxRes) CV_OVERRIDE;
+        float getTrackingScore() CV_OVERRIDE;
 
-    // Save the target bounding box for each frame.
-    std::vector<float> targetSz = {0, 0};  // H and W of bounding box
-    std::vector<float> targetPos = {0, 0}; // center point of bounding box (x, y)
-    float tracking_score;
+        // Save the target bounding box for each frame.
+        std::vector<float> targetSz = {0, 0};  // H and W of bounding box
+        std::vector<float> targetPos = {0, 0}; // center point of bounding box (x, y)
+        float tracking_score{};
 
-    struct trackerConfig
-    {
-        float windowInfluence = 0.455f;
-        float lr = 0.37f;
-        float contextAmount = 0.5;
-        bool swapRB = true;
-        int totalStride = 16;
-        float penaltyK = 0.055f;
+        struct trackerConfig
+        {
+            float windowInfluence = 0.455f;
+            float lr = 0.37f;
+            float contextAmount = 0.5;
+            bool swapRB = true;
+            int totalStride = 16;
+            float penaltyK = 0.055f;
+        };
+
+    protected:
+        const int exemplarSize = 127;
+        const int instanceSize = 255;
+
+        trackerConfig trackState;
+        int scoreSize{};
+        Size imgSize = {0, 0};
+        Mat hanningWindow;
+        Mat grid2searchX, grid2searchY;
+
+        dnn::Net backbone, neckhead;
+        Mat image;
+
+        void getSubwindow(Mat& dstCrop, const Mat& srcImg, int originalSz, int resizeSz) const;
+        void generateGrids();
     };
-
-protected:
-    const int exemplarSize = 127;
-    const int instanceSize = 255;
-
-    trackerConfig trackState;
-    int scoreSize;
-    Size imgSize = {0, 0};
-    Mat hanningWindow;
-    Mat grid2searchX, grid2searchY;
-
-    dnn::Net backbone, neckhead;
-    Mat image;
-
-    void getSubwindow(Mat& dstCrop, Mat& srcImg, int originalSz, int resizeSz);
-    void generateGrids();
-};
+}
 
 void TrackerNanoImpl::generateGrids()
 {
-    int sz = scoreSize;
+    const int sz = scoreSize;
     const int sz2 = sz / 2;
 
     std::vector<float> x1Vec(sz, 0);
 
     for (int i = 0; i < sz; i++)
     {
-        x1Vec[i] = (float)(i - sz2);
+        x1Vec[i] = static_cast<float>(i - sz2);
     }
 
-    Mat x1M(1, sz, CV_32FC1, x1Vec.data());
+    const Mat x1M(1, sz, CV_32FC1, x1Vec.data());
 
     cv::repeat(x1M, sz, 1, grid2searchX);
     cv::repeat(x1M.t(), 1, sz, grid2searchY);
@@ -176,47 +171,46 @@ void TrackerNanoImpl::init(InputArray image_, const Rect &boundingBox_)
     image = image_.getMat().clone();
 
     // convert Rect2d from left-up to center.
-    targetPos[0] = float(boundingBox_.x) + float(boundingBox_.width) * 0.5f;
-    targetPos[1] = float(boundingBox_.y) + float(boundingBox_.height) * 0.5f;
+    targetPos[0] = static_cast<float>(boundingBox_.x) + static_cast<float>(boundingBox_.width) * 0.5f;
+    targetPos[1] = static_cast<float>(boundingBox_.y) + static_cast<float>(boundingBox_.height) * 0.5f;
 
-    targetSz[0] = float(boundingBox_.width);
-    targetSz[1] = float(boundingBox_.height);
+    targetSz[0] = static_cast<float>(boundingBox_.width);
+    targetSz[1] = static_cast<float>(boundingBox_.height);
 
     imgSize = image.size();
 
     // Extent the bounding box.
-    float sumSz = targetSz[0] + targetSz[1];
-    float wExtent = targetSz[0] + trackState.contextAmount * (sumSz);
-    float hExtent = targetSz[1] + trackState.contextAmount * (sumSz);
-    int sz = int(cv::sqrt(wExtent * hExtent));
+    const float sumSz = targetSz[0] + targetSz[1];
+    const float wExtent = targetSz[0] + trackState.contextAmount * (sumSz);
+    const float hExtent = targetSz[1] + trackState.contextAmount * (sumSz);
+    const int sz = static_cast<int>(cv::sqrt(wExtent * hExtent));
 
     Mat crop;
     getSubwindow(crop, image, sz, exemplarSize);
-    Mat blob = dnn::blobFromImage(crop, 1.0, Size(), Scalar(), trackState.swapRB);
+    const Mat blob = dnn::blobFromImage(crop, 1.0, Size(), Scalar(), trackState.swapRB);
 
     backbone.setInput(blob);
-    Mat out = backbone.forward(); // Feature extraction.
+    const Mat out = backbone.forward(); // Feature extraction.
     neckhead.setInput(out, "input1");
 
     createHanningWindow(hanningWindow, Size(scoreSize, scoreSize), CV_32F);
     generateGrids();
 }
 
-void TrackerNanoImpl::getSubwindow(Mat& dstCrop, Mat& srcImg, int originalSz, int resizeSz)
-{
-    Scalar avgChans = mean(srcImg);
-    Size imgSz = srcImg.size();
-    int c = (originalSz + 1) / 2;
+void TrackerNanoImpl::getSubwindow(Mat& dstCrop, const Mat& srcImg, const int originalSz, const int resizeSz) const {
+    const Scalar avgChans = mean(srcImg);
+    const Size imgSz = srcImg.size();
+    const int c = (originalSz + 1) / 2;
 
-    int context_xmin = (int)(targetPos[0]) - c;
+    int context_xmin = static_cast<int>(targetPos[0]) - c;
     int context_xmax = context_xmin + originalSz - 1;
-    int context_ymin = (int)(targetPos[1]) - c;
+    int context_ymin = static_cast<int>(targetPos[1]) - c;
     int context_ymax = context_ymin + originalSz - 1;
 
-    int left_pad = std::max(0, -context_xmin);
-    int top_pad = std::max(0, -context_ymin);
-    int right_pad = std::max(0, context_xmax - imgSz.width + 1);
-    int bottom_pad = std::max(0, context_ymax - imgSz.height + 1);
+    const int left_pad = std::max(0, -context_xmin);
+    const int top_pad = std::max(0, -context_ymin);
+    const int right_pad = std::max(0, context_xmax - imgSz.width + 1);
+    const int bottom_pad = std::max(0, context_ymax - imgSz.height + 1);
 
     context_xmin += left_pad;
     context_xmax += left_pad;
@@ -242,7 +236,7 @@ void TrackerNanoImpl::getSubwindow(Mat& dstCrop, Mat& srcImg, int originalSz, in
 bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
 {
     image = image_.getMat().clone();
-    int targetSzSum = (int)(targetSz[0] + targetSz[1]);
+    int targetSzSum = static_cast<int>(targetSz[0] + targetSz[1]);
 
     float wc = targetSz[0] + trackState.contextAmount * targetSzSum;
     float hc = targetSz[1] + trackState.contextAmount * targetSzSum;
@@ -253,7 +247,7 @@ bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
     targetSz[1] *= scale_z;
 
     Mat crop;
-    getSubwindow(crop, image, int(sx), instanceSize);
+    getSubwindow(crop, image, static_cast<int>(sx), instanceSize);
 
     Mat blob = dnn::blobFromImage(crop, 1.0, Size(), Scalar(), trackState.swapRB);
     backbone.setInput(blob);
@@ -303,7 +297,7 @@ bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
 
     // get Max
     int bestID[2] = { 0, 0 };
-    minMaxIdx(pscore, 0, 0, 0, bestID);
+    minMaxIdx(pscore, nullptr, nullptr, nullptr, bestID);
 
     tracking_score = pscore.at<float>(bestID);
 
@@ -330,10 +324,10 @@ bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
     float resW = predW * lr + (1 - lr) * targetSz[0];
     float resH = predH * lr + (1 - lr) * targetSz[1];
 
-    resX = std::max(0.f, std::min((float)imgSize.width, resX));
-    resY = std::max(0.f, std::min((float)imgSize.height, resY));
-    resW = std::max(10.f, std::min((float)imgSize.width, resW));
-    resH = std::max(10.f, std::min((float)imgSize.height, resH));
+    resX = std::max(0.f, std::min(static_cast<float>(imgSize.width), resX));
+    resY = std::max(0.f, std::min(static_cast<float>(imgSize.height), resY));
+    resW = std::max(10.f, std::min(static_cast<float>(imgSize.width), resW));
+    resH = std::max(10.f, std::min(static_cast<float>(imgSize.height), resH));
 
     targetPos[0] = resX;
     targetPos[1] = resY;
@@ -341,7 +335,12 @@ bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
     targetSz[1] = resH;
 
     // convert center to Rect.
-    boundingBoxRes = { int(resX - resW/2), int(resY - resH/2), int(resW), int(resH)};
+    boundingBoxRes = {
+        static_cast<int>(resX - resW / 2),
+        static_cast<int>(resY - resH / 2),
+        static_cast<int>(resW),
+        static_cast<int>(resH)
+    };
     return true;
 }
 
