@@ -154,6 +154,13 @@ namespace {
 #endif
     }
 
+    // Per-image learning policy. Localization/recovery thresholds remain separate;
+    // accepted moving targets can adapt without changing recovery identity checks.
+    constexpr double milLearningMinNcc = .45;
+    constexpr int milLearningResumeObservations = 2;
+    constexpr double milLearningAnchorMinNcc = .75;
+    constexpr double milLearningAnchorMargin = .10;
+
     struct MILLocalChoice
     {
         bool accepted, keepProposal, disagreement;
@@ -187,6 +194,14 @@ namespace {
     bool protectedMILCorrectionDisagrees(const double proposed, const double corrected)
     {
         return proposed >= .15 && proposed > corrected + .02;
+    }
+
+    // Two-pixel framing differences must have substantial independent support
+    // before they freeze adaptation. This check never changes the returned box.
+    bool protectedMILLearningDisagrees(const double center, const double best, const Point offset)
+    {
+        return best >= milLearningAnchorMinNcc && best > center + milLearningAnchorMargin &&
+               (std::abs(offset.x) > 1 || std::abs(offset.y) > 1);
     }
 
     // Per-tracker image-clock motion. Predictions only choose candidate coverage;
@@ -453,13 +468,13 @@ namespace {
                 {
                     provisional = refined;
                     weakFrames = 0;
-                    const bool anchorDisagrees = !choice.disagreement && acceptedScore >= .55 &&
+                    const bool anchorDisagrees = !choice.disagreement && acceptedScore >= milLearningMinNcc &&
                                                   learningDisagrees(refined, trace);
-                    if (choice.disagreement || acceptedScore < .55 || anchorDisagrees)
+                    if (choice.disagreement || acceptedScore < milLearningMinNcc || anchorDisagrees)
                         suspendLearning();
                     else if (suspect)
-                        agreements = std::min(agreements + 1, 3);
-                    train = !suspect || agreements >= 3;
+                        agreements = std::min(agreements + 1, milLearningResumeObservations);
+                    train = !suspect || agreements >= milLearningResumeObservations;
                     // A strong, unambiguous seed-supported correction is an observed
                     // location even while classifier disagreement keeps learning
                     // frozen. Do not starve motion of those verified measurements.
@@ -694,8 +709,8 @@ namespace {
                     agreements = 0;
                 suspect = true;
                 fallbackReference = reference;
-                agreements = strong ? std::min(agreements + 1, 3) : 0;
-                train = agreements >= 3;
+                agreements = strong ? std::min(agreements + 1, milLearningResumeObservations) : 0;
+                train = agreements >= milLearningResumeObservations;
                 if (!train)
                 {
                     historyGood = 0;
@@ -800,8 +815,7 @@ namespace {
                 return false; // Unknown protected appearance is not proof of loss.
             Point offset;
             const double best = probeProtected(reference, box, bestCenter, offset);
-            const bool disagrees = best >= .65 && best > bestCenter + .04 &&
-                                   (std::abs(offset.x) > 1 || std::abs(offset.y) > 1);
+            const bool disagrees = protectedMILLearningDisagrees(bestCenter, best, offset);
             if (trace)
             {
                 trace->anchorBest = best;

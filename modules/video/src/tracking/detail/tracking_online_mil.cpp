@@ -46,7 +46,7 @@ ClfMilBoost::Params::Params()
 {
     _numSel = 50;
     _numFeat = 250;
-    _lRate = 0.85f;
+    _lRate = 0.80f;
 }
 
 ClfMilBoost::ClfMilBoost()
@@ -271,7 +271,7 @@ void ClfOnlineStump::init()
     _mu1 = 0;
     _sig0 = 1;
     _sig1 = 1;
-    _lRate = 0.85f;
+    _lRate = 0.80f;
     _trained = false;
 }
 
