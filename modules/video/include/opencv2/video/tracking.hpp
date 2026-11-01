@@ -935,6 +935,20 @@ public:
     Ptr<TrackerNano> create(const dnn::Net& backbone, const dnn::Net& neckhead);
 #endif
 
+    /** @brief Update using explicit caller-owned temporal state and captured image time.
+     * temporalState is a preallocated 1x23 CV_64F Mat: schema=3, raw target
+     * center x/y and width/height, last admitted seconds, 15 One Euro state
+     * values, then immutable seed width/height. The caller moves this state
+     * between serialized detector resources; each native instance keeps only
+     * its model/template and reusable inference buffers. The raw target drives
+     * the next crop. Seed-relative expansion uses the same logarithmic soft
+     * clamp as TrackerVit, while successful returned boxes receive output-only
+     * One Euro smoothing. Non-advancing image times return false. On exceptions
+     * the caller must invalidate the state/model generation.
+     */
+    CV_WRAP virtual bool updateWithState(InputArray image, InputOutputArray temporalState,
+                                         CV_OUT Rect& boundingBox, double imageTimeSeconds) = 0;
+
     /** @brief Return tracking score
     */
     CV_WRAP virtual float getTrackingScore() = 0;

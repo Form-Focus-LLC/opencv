@@ -258,61 +258,6 @@ bool TrackerVitImpl::update(InputArray image, Rect& boundingBox)
     return updateFrame(image, boundingBox, rect_last);
 }
 
-// Fixed seed-relative area prior. Preserve the selected aspect in working pixels;
-// Android's inverse display transform restores the aspect the user actually drew.
-static double vitLimitedArea(double proposedArea, double seedArea)
-{
-    const double knee = seedArea * 1.10;
-    const double span = seedArea * 0.15;
-    if (proposedArea <= knee) return proposedArea;
-    // Unit slope at the knee, then logarithmically decreasing response, asymptotic
-    // to 1.25 * seedArea. Never compound the limit against a prior frame's area.
-    const double growth = std::log1p((proposedArea - knee) / span);
-    return knee + span * (growth / (1. + growth));
-}
-
-static bool vitSafeBox(const Rect& box, Size frame)
-{
-    return box.x > 0 && box.y > 0 && box.width > 0 && box.height > 0 &&
-        static_cast<int64>(box.x) + box.width < frame.width &&
-        static_cast<int64>(box.y) + box.height < frame.height;
-}
-
-static Rect vitConstrainBox(const Rect& proposed, int seedWidth, int seedHeight,
-                            Size frame, bool softenExpansion)
-{
-    // Do not turn a raw unsafe result into an apparently valid observation.
-    if (!vitSafeBox(proposed, frame)) return proposed;
-    const double seedArea = static_cast<double>(seedWidth) * seedHeight;
-    const double proposedArea = static_cast<double>(proposed.width) * proposed.height;
-    const double area = softenExpansion ? vitLimitedArea(proposedArea, seedArea)
-                                       : std::min(proposedArea, seedArea * 1.25);
-    const double scale = std::sqrt(area / seedArea);
-    // Nearest-pixel dimensions avoid systematic shrinkage from repeated flooring.
-    // A box already within rounding tolerance needs no second aspect adjustment.
-    const double cap = seedArea * 1.25;
-    if (!softenExpansion && proposedArea <= cap &&
-        std::abs(proposed.width * static_cast<double>(seedHeight) -
-                 proposed.height * static_cast<double>(seedWidth)) <= .5 * (seedWidth + seedHeight))
-        return proposed;
-    int width = std::max(1, cvRound(seedWidth * scale));
-    int height = std::max(1, cvRound(seedHeight * scale));
-    if (static_cast<double>(width) * height > cap)
-    {
-        // Select the feasible one-pixel correction that best retains seed aspect.
-        const bool canReduceWidth = width > 1 && static_cast<double>(width - 1) * height <= cap;
-        const bool canReduceHeight = height > 1 && static_cast<double>(height - 1) * width <= cap;
-        if (canReduceWidth && (!canReduceHeight ||
-            std::abs((width - 1.) * seedHeight - height * static_cast<double>(seedWidth)) <=
-            std::abs(width * static_cast<double>(seedHeight) - (height - 1.) * seedWidth)))
-            --width;
-        else if (canReduceHeight) --height;
-        else { width = std::max(1, width - 1); height = std::max(1, height - 1); }
-    }
-    return Rect(cvRound(proposed.x + (proposed.width - width) * .5),
-                cvRound(proposed.y + (proposed.height - height) * .5), width, height);
-}
-
 bool TrackerVitImpl::updateWithState(InputArray image, InputOutputArray temporalState,
                                     Rect& boundingBox, double imageTimeSeconds)
 {
@@ -339,13 +284,15 @@ bool TrackerVitImpl::updateWithState(InputArray image, InputOutputArray temporal
     if (found)
     {
         const int seedWidth = static_cast<int>(state[21]), seedHeight = static_cast<int>(state[22]);
-        searchRect = vitConstrainBox(searchRect, seedWidth, seedHeight, image.size(), true);
+        searchRect = detail::constrainTrackerBox(
+            searchRect, seedWidth, seedHeight, image.size(), true);
         state[1] = searchRect.x; state[2] = searchRect.y;
         state[3] = searchRect.width; state[4] = searchRect.height;
         boundingBox = smoothing.apply(searchRect, imageTimeSeconds, image.size());
         // Edge smoothing may change aspect slightly. Reapply shape/ceiling only;
         // do not soften the already-limited area a second time.
-        boundingBox = vitConstrainBox(boundingBox, seedWidth, seedHeight, image.size(), false);
+        boundingBox = detail::constrainTrackerBox(
+            boundingBox, seedWidth, seedHeight, image.size(), false);
     }
     else smoothing.missed();
     return found;

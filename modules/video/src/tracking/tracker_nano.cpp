@@ -10,6 +10,7 @@
 // Link to original training repo: https://github.com/HonglinChu/SiamTrackers/tree/master/NanoTrack
 
 #include "../precomp.hpp"
+#include "detail/tracker_box_smoothing.hpp"
 #ifdef HAVE_OPENCV_DNN
 #include "opencv2/dnn.hpp"
 #endif
@@ -34,19 +35,17 @@ TrackerNano::Params::Params()
 }
 
 #ifdef HAVE_OPENCV_DNN
-static void softmax(const Mat& src, Mat& dst)
+static void softmax(const Mat& src, Mat& dst, Mat& maxBuffer, Mat& sumBuffer)
 {
-    Mat maxVal;
-    cv::max(src.row(1), src.row(0), maxVal);
-
-    src.row(1) -= maxVal;
-    src.row(0) -= maxVal;
-
-    exp(src, dst);
-
-    const Mat sumVal = dst.row(0) + dst.row(1);
-    dst.row(0) = dst.row(0) / sumVal;
-    dst.row(1) = dst.row(1) / sumVal;
+    CV_Assert(src.dims == 2 && src.rows == 2 && src.type() == CV_32FC1);
+    cv::max(src.row(1), src.row(0), maxBuffer);
+    dst.create(src.rows, src.cols, src.type());
+    subtract(src.row(0), maxBuffer, dst.row(0));
+    subtract(src.row(1), maxBuffer, dst.row(1));
+    exp(dst, dst);
+    add(dst.row(0), dst.row(1), sumBuffer);
+    divide(dst.row(0), sumBuffer, dst.row(0));
+    divide(dst.row(1), sumBuffer, dst.row(1));
 }
 
 static float sizeCal(float w, float h)
@@ -56,13 +55,15 @@ static float sizeCal(float w, float h)
     return sqrt(sz2);
 }
 
-static Mat sizeCal(const Mat& w, const Mat& h)
+static void sizeCal(const Mat& w, const Mat& h, Mat& result,
+                    Mat& padBuffer, Mat& widthBuffer, Mat& heightBuffer)
 {
-    const Mat pad = (w + h) * 0.5;
-    Mat sz2 = (w + pad).mul((h + pad));
-
-    cv::sqrt(sz2, sz2);
-    return sz2;
+    add(w, h, padBuffer);
+    multiply(padBuffer, .5, padBuffer);
+    add(w, padBuffer, widthBuffer);
+    add(h, padBuffer, heightBuffer);
+    multiply(widthBuffer, heightBuffer, result);
+    cv::sqrt(result, result);
 }
 
 // Similar python code: r = np.maximum(r, 1. / r) # r is matrix
@@ -105,11 +106,13 @@ namespace {
 
         void init(InputArray image_, const Rect& boundingBox_) CV_OVERRIDE;
         bool update(InputArray image_, Rect& boundingBoxRes) CV_OVERRIDE;
+        bool updateWithState(InputArray image_, InputOutputArray temporalState,
+                             Rect& boundingBox, double imageTimeSeconds) CV_OVERRIDE;
         float getTrackingScore() CV_OVERRIDE;
 
         // Save the target bounding box for each frame.
-        std::vector<float> targetSz = {0, 0};  // H and W of bounding box
-        std::vector<float> targetPos = {0, 0}; // center point of bounding box (x, y)
+        Size2f targetSize;
+        Point2f targetPosition;
         float tracking_score{};
 
         struct trackerConfig
@@ -133,9 +136,20 @@ namespace {
         Mat grid2searchX, grid2searchY;
 
         dnn::Net backbone, neckhead;
-        Mat image;
+        Mat paddingBuffer, cropBuffer;
+        Mat templateBlob, searchBlob, templateFeature, searchFeature;
+        Mat softmaxBuffer, softmaxMaxBuffer, softmaxSumBuffer;
+        Mat predX1, predY1, predX2, predY2, predWidth, predHeight;
+        Mat sizePadBuffer, sizeWidthBuffer, sizeHeightBuffer;
+        Mat scalePenalty, ratioPrediction, ratioPenalty, penalty, penalizedScore;
+        const std::vector<String> outputNames{"output1", "output2"};
+        std::vector<Mat> outputs = std::vector<Mat>(2);
+        Size seedSize;
+        bool initialized = false;
 
-        void getSubwindow(Mat& dstCrop, const Mat& srcImg, int originalSz, int resizeSz) const;
+        void getSubwindow(Mat& dstCrop, const Mat& srcImg, Point2f center,
+                          int originalSz, int resizeSz);
+        bool updateFrame(InputArray image, Rect& boundingBox, Point2f& center, Size2f& size);
         void generateGrids();
     };
 }
@@ -166,45 +180,54 @@ void TrackerNanoImpl::generateGrids()
 
 void TrackerNanoImpl::init(InputArray image_, const Rect &boundingBox_)
 {
+    initialized = false;
+    tracking_score = 0.f;
     scoreSize = (instanceSize - exemplarSize) / trackState.totalStride + 8;
     trackState = trackerConfig();
-    image = image_.getMat().clone();
+    const Mat image = image_.getMat();
+    CV_Assert(!image.empty() && image.dims == 2 && image.type() == CV_8UC3);
+    CV_Assert(boundingBox_.x >= 0 && boundingBox_.y >= 0 &&
+              boundingBox_.width > 0 && boundingBox_.height > 0 &&
+              static_cast<int64>(boundingBox_.x) + boundingBox_.width <= image.cols &&
+              static_cast<int64>(boundingBox_.y) + boundingBox_.height <= image.rows);
 
     // convert Rect2d from left-up to center.
-    targetPos[0] = static_cast<float>(boundingBox_.x) + static_cast<float>(boundingBox_.width) * 0.5f;
-    targetPos[1] = static_cast<float>(boundingBox_.y) + static_cast<float>(boundingBox_.height) * 0.5f;
-
-    targetSz[0] = static_cast<float>(boundingBox_.width);
-    targetSz[1] = static_cast<float>(boundingBox_.height);
+    targetPosition.x = static_cast<float>(boundingBox_.x) +
+        static_cast<float>(boundingBox_.width) * 0.5f;
+    targetPosition.y = static_cast<float>(boundingBox_.y) +
+        static_cast<float>(boundingBox_.height) * 0.5f;
+    targetSize.width = static_cast<float>(boundingBox_.width);
+    targetSize.height = static_cast<float>(boundingBox_.height);
 
     imgSize = image.size();
+    seedSize = boundingBox_.size();
 
     // Extent the bounding box.
-    const float sumSz = targetSz[0] + targetSz[1];
-    const float wExtent = targetSz[0] + trackState.contextAmount * (sumSz);
-    const float hExtent = targetSz[1] + trackState.contextAmount * (sumSz);
+    const float sumSz = targetSize.width + targetSize.height;
+    const float wExtent = targetSize.width + trackState.contextAmount * sumSz;
+    const float hExtent = targetSize.height + trackState.contextAmount * sumSz;
     const int sz = static_cast<int>(cv::sqrt(wExtent * hExtent));
 
-    Mat crop;
-    getSubwindow(crop, image, sz, exemplarSize);
-    const Mat blob = dnn::blobFromImage(crop, 1.0, Size(), Scalar(), trackState.swapRB);
-
-    backbone.setInput(blob);
-    const Mat out = backbone.forward(); // Feature extraction.
-    neckhead.setInput(out, "input1");
+    getSubwindow(cropBuffer, image, targetPosition, sz, exemplarSize);
+    dnn::blobFromImage(cropBuffer, templateBlob, 1.0, Size(), Scalar(), trackState.swapRB);
+    backbone.setInput(templateBlob);
+    backbone.forward(templateFeature);
+    neckhead.setInput(templateFeature, "input1");
 
     createHanningWindow(hanningWindow, Size(scoreSize, scoreSize), CV_32F);
     generateGrids();
+    initialized = true;
 }
 
-void TrackerNanoImpl::getSubwindow(Mat& dstCrop, const Mat& srcImg, const int originalSz, const int resizeSz) const {
-    const Scalar avgChans = mean(srcImg);
+void TrackerNanoImpl::getSubwindow(Mat& dstCrop, const Mat& srcImg, Point2f center,
+                                   const int originalSz, const int resizeSz) {
+    CV_CheckGT(originalSz, 0, "Nano crop requires a positive extent");
     const Size imgSz = srcImg.size();
     const int c = (originalSz + 1) / 2;
 
-    int context_xmin = static_cast<int>(targetPos[0]) - c;
+    int context_xmin = static_cast<int>(center.x) - c;
     int context_xmax = context_xmin + originalSz - 1;
-    int context_ymin = static_cast<int>(targetPos[1]) - c;
+    int context_ymin = static_cast<int>(center.y) - c;
     int context_ymax = context_ymin + originalSz - 1;
 
     const int left_pad = std::max(0, -context_xmin);
@@ -226,121 +249,166 @@ void TrackerNanoImpl::getSubwindow(Mat& dstCrop, const Mat& srcImg, const int or
     }
     else // Crop image with padding, and the padding value is avgChans
     {
-        cv::Mat tmpMat;
-        cv::copyMakeBorder(srcImg, tmpMat, top_pad, bottom_pad, left_pad, right_pad, cv::BORDER_CONSTANT, avgChans);
-        cropImg = tmpMat(cv::Rect(context_xmin, context_ymin, context_xmax - context_xmin + 1, context_ymax - context_ymin + 1));
+        const Scalar avgChans = mean(srcImg);
+        cv::copyMakeBorder(srcImg, paddingBuffer, top_pad, bottom_pad, left_pad, right_pad,
+                           cv::BORDER_CONSTANT, avgChans);
+        cropImg = paddingBuffer(cv::Rect(context_xmin, context_ymin,
+                                         context_xmax - context_xmin + 1,
+                                         context_ymax - context_ymin + 1));
     }
     resize(cropImg, dstCrop, Size(resizeSz, resizeSz));
 }
 
 bool TrackerNanoImpl::update(InputArray image_, Rect &boundingBoxRes)
 {
-    image = image_.getMat().clone();
-    int targetSzSum = static_cast<int>(targetSz[0] + targetSz[1]);
+    const bool found = updateFrame(image_, boundingBoxRes, targetPosition, targetSize);
+    if (found)
+    {
+        boundingBoxRes = detail::constrainTrackerBox(
+            boundingBoxRes, seedSize.width, seedSize.height, imgSize, true);
+        targetPosition.x = boundingBoxRes.x + boundingBoxRes.width * .5f;
+        targetPosition.y = boundingBoxRes.y + boundingBoxRes.height * .5f;
+        targetSize.width = static_cast<float>(boundingBoxRes.width);
+        targetSize.height = static_cast<float>(boundingBoxRes.height);
+    }
+    return found;
+}
 
-    float wc = targetSz[0] + trackState.contextAmount * targetSzSum;
-    float hc = targetSz[1] + trackState.contextAmount * targetSzSum;
-    float sz = cv::sqrt(wc * hc);
-    float scale_z = exemplarSize / sz;
-    float sx = sz * (instanceSize / exemplarSize);
-    targetSz[0] *= scale_z;
-    targetSz[1] *= scale_z;
+bool TrackerNanoImpl::updateWithState(InputArray image_, InputOutputArray temporalState,
+                                      Rect& boundingBox, double imageTimeSeconds)
+{
+    CV_Assert(initialized);
+    CV_Assert(std::isfinite(imageTimeSeconds) && imageTimeSeconds >= 0.);
+    const Mat image = image_.getMat();
+    CV_Assert(!image.empty() && image.dims == 2 && image.type() == CV_8UC3);
+    Mat stateMat = temporalState.getMat();
+    CV_Assert(stateMat.type() == CV_64FC1 && stateMat.rows == 1 && stateMat.cols == 23);
+    double* state = stateMat.ptr<double>();
+    CV_Assert(state[0] == 3.);
+    for (int i = 1; i < 23; ++i)
+        CV_Assert(std::isfinite(state[i]));
+    CV_Assert(state[1] >= 0. && state[1] <= image.cols);
+    CV_Assert(state[2] >= 0. && state[2] <= image.rows);
+    CV_Assert(state[3] > 0. && state[3] <= image.cols);
+    CV_Assert(state[4] > 0. && state[4] <= image.rows);
+    CV_Assert(state[21] > 0. && state[21] <= image.cols && state[21] == std::floor(state[21]));
+    CV_Assert(state[22] > 0. && state[22] <= image.rows && state[22] == std::floor(state[22]));
+    if (imageTimeSeconds <= state[5])
+        return false;
 
-    Mat crop;
-    getSubwindow(crop, image, static_cast<int>(sx), instanceSize);
+    Point2f center(static_cast<float>(state[1]), static_cast<float>(state[2]));
+    Size2f size(static_cast<float>(state[3]), static_cast<float>(state[4]));
+    // Mark consumption before inference; Android invalidates every slot after an exception.
+    state[5] = imageTimeSeconds;
+    detail::TrackerBoxSmoothing smoothing(state + 6);
+    const bool found = updateFrame(image, boundingBox, center, size);
+    if (found)
+    {
+        const int seedWidth = static_cast<int>(state[21]);
+        const int seedHeight = static_cast<int>(state[22]);
+        const Rect rawBox = detail::constrainTrackerBox(
+            boundingBox, seedWidth, seedHeight, image.size(), true);
+        state[1] = rawBox.x + rawBox.width * .5;
+        state[2] = rawBox.y + rawBox.height * .5;
+        state[3] = rawBox.width;
+        state[4] = rawBox.height;
+        boundingBox = smoothing.apply(rawBox, imageTimeSeconds, image.size());
+        // Filtering may alter aspect by a pixel. Reapply shape and the hard ceiling,
+        // without applying the logarithmic response to the same update twice.
+        boundingBox = detail::constrainTrackerBox(
+            boundingBox, seedWidth, seedHeight, image.size(), false);
+    }
+    else
+        smoothing.missed();
+    return found;
+}
 
-    Mat blob = dnn::blobFromImage(crop, 1.0, Size(), Scalar(), trackState.swapRB);
-    backbone.setInput(blob);
-    Mat xf = backbone.forward();
-    neckhead.setInput(xf, "input2");
-    std::vector<String> outputName = {"output1", "output2"};
-    std::vector<Mat> outs;
-    neckhead.forward(outs, outputName);
+bool TrackerNanoImpl::updateFrame(InputArray image_, Rect& boundingBoxRes,
+                                  Point2f& center, Size2f& size)
+{
+    CV_Assert(initialized);
+    const Mat image = image_.getMat();
+    CV_Assert(!image.empty() && image.dims == 2 && image.type() == CV_8UC3);
+    CV_Assert(size.width > 0.f && size.height > 0.f);
+    imgSize = image.size();
+    const float targetSizeSum = size.width + size.height;
+    const float wc = size.width + trackState.contextAmount * targetSizeSum;
+    const float hc = size.height + trackState.contextAmount * targetSizeSum;
+    const float sz = cv::sqrt(wc * hc);
+    CV_Assert(std::isfinite(sz) && sz > 0.f);
+    const float scaleZ = exemplarSize / sz;
+    const float searchExtent = sz * (static_cast<float>(instanceSize) / exemplarSize);
 
-    CV_Assert(outs.size() == 2);
+    getSubwindow(cropBuffer, image, center, std::max(1, cvRound(searchExtent)), instanceSize);
+    dnn::blobFromImage(cropBuffer, searchBlob, 1.0, Size(), Scalar(), trackState.swapRB);
+    backbone.setInput(searchBlob);
+    backbone.forward(searchFeature);
+    neckhead.setInput(searchFeature, "input2");
+    neckhead.forward(outputs, outputNames);
+    CV_Assert(outputs.size() == 2);
 
-    Mat clsScore = outs[0]; // 1x2x16x16
-    Mat bboxPred = outs[1]; // 1x4x16x16
+    const Mat clsScore = outputs[0].reshape(1, 2);
+    const Mat bboxPred = outputs[1].reshape(1, 4);
+    CV_Assert(clsScore.cols == scoreSize * scoreSize &&
+              bboxPred.cols == scoreSize * scoreSize);
+    softmax(clsScore, softmaxBuffer, softmaxMaxBuffer, softmaxSumBuffer);
+    const Mat score = softmaxBuffer.row(1).reshape(1, scoreSize);
+    const Mat bbox0 = bboxPred.row(0).reshape(1, scoreSize);
+    const Mat bbox1 = bboxPred.row(1).reshape(1, scoreSize);
+    const Mat bbox2 = bboxPred.row(2).reshape(1, scoreSize);
+    const Mat bbox3 = bboxPred.row(3).reshape(1, scoreSize);
+    subtract(grid2searchX, bbox0, predX1);
+    subtract(grid2searchY, bbox1, predY1);
+    add(grid2searchX, bbox2, predX2);
+    add(grid2searchY, bbox3, predY2);
+    subtract(predX2, predX1, predWidth);
+    subtract(predY2, predY1, predHeight);
 
-    clsScore = clsScore.reshape(0, {2, scoreSize, scoreSize});
-    bboxPred = bboxPred.reshape(0, {4, scoreSize, scoreSize});
+    // Compare predicted shape with target dimensions, not target screen position.
+    sizeCal(predWidth, predHeight, scalePenalty,
+            sizePadBuffer, sizeWidthBuffer, sizeHeightBuffer);
+    divide(scalePenalty, sizeCal(size.width * scaleZ, size.height * scaleZ), scalePenalty);
+    elementReciprocalMax(scalePenalty);
+    divide(predWidth, predHeight, ratioPrediction);
+    divide(size.width / size.height, ratioPrediction, ratioPenalty);
+    elementReciprocalMax(ratioPenalty);
 
-    Mat scoreSoftmax; // 2x16x16
-    softmax(clsScore, scoreSoftmax);
+    multiply(ratioPenalty, scalePenalty, penalty);
+    subtract(penalty, Scalar::all(1), penalty);
+    multiply(penalty, -trackState.penaltyK, penalty);
+    exp(penalty, penalty);
+    multiply(penalty, score, penalizedScore);
+    addWeighted(penalizedScore, 1. - trackState.windowInfluence,
+                hanningWindow, trackState.windowInfluence, 0., penalizedScore);
 
-    Mat score = scoreSoftmax.row(1);
-    score = score.reshape(0, {scoreSize, scoreSize});
+    int bestID[2] = {0, 0};
+    minMaxIdx(penalizedScore, nullptr, nullptr, nullptr, bestID);
+    tracking_score = penalizedScore.at<float>(bestID);
 
-    Mat predX1 = grid2searchX - bboxPred.row(0).reshape(0, {scoreSize, scoreSize});
-    Mat predY1 = grid2searchY - bboxPred.row(1).reshape(0, {scoreSize, scoreSize});
-    Mat predX2 = grid2searchX + bboxPred.row(2).reshape(0, {scoreSize, scoreSize});
-    Mat predY2 = grid2searchY + bboxPred.row(3).reshape(0, {scoreSize, scoreSize});
+    const float x1 = predX1.at<float>(bestID);
+    const float x2 = predX2.at<float>(bestID);
+    const float y1 = predY1.at<float>(bestID);
+    const float y2 = predY2.at<float>(bestID);
+    const float predictedCenterX = (x1 + x2) * .5f;
+    const float predictedCenterY = (y1 + y2) * .5f;
+    const float predictedWidth = (x2 - x1) / scaleZ;
+    const float predictedHeight = (y2 - y1) / scaleZ;
+    const float deltaX = (predictedCenterX - instanceSize * .5f) / scaleZ;
+    const float deltaY = (predictedCenterY - instanceSize * .5f) / scaleZ;
+    const float learningRate = penalty.at<float>(bestID) *
+        score.at<float>(bestID) * trackState.lr;
 
-    // size penalty
-    // scale penalty
-    Mat sc = sizeCal(predX2 - predX1, predY2 - predY1)/sizeCal(targetPos[0], targetPos[1]);
-    elementReciprocalMax(sc);
-
-    // ratio penalty
-    float ratioVal = targetSz[0] / targetSz[1];
-
-    Mat ratioM(scoreSize, scoreSize, CV_32FC1, Scalar::all(ratioVal));
-    Mat rc = ratioM / ((predX2 - predX1) / (predY2 - predY1));
-    elementReciprocalMax(rc);
-
-    Mat penalty;
-    exp(((rc.mul(sc) - 1) * trackState.penaltyK * (-1)), penalty);
-    Mat pscore = penalty.mul(score);
-
-    // Window penalty
-    pscore = pscore * (1.0 - trackState.windowInfluence) + hanningWindow * trackState.windowInfluence;
-
-    // get Max
-    int bestID[2] = { 0, 0 };
-    minMaxIdx(pscore, nullptr, nullptr, nullptr, bestID);
-
-    tracking_score = pscore.at<float>(bestID);
-
-    float x1Val = predX1.at<float>(bestID);
-    float x2Val = predX2.at<float>(bestID);
-    float y1Val = predY1.at<float>(bestID);
-    float y2Val = predY2.at<float>(bestID);
-
-    float predXs = (x1Val + x2Val)/2;
-    float predYs = (y1Val + y2Val)/2;
-    float predW = (x2Val - x1Val)/scale_z;
-    float predH = (y2Val - y1Val)/scale_z;
-
-    float diffXs = (predXs - instanceSize / 2) / scale_z;
-    float diffYs = (predYs - instanceSize / 2) / scale_z;
-
-    targetSz[0] /= scale_z;
-    targetSz[1] /= scale_z;
-
-    float lr = penalty.at<float>(bestID) * score.at<float>(bestID) * trackState.lr;
-
-    float resX = targetPos[0] + diffXs;
-    float resY = targetPos[1] + diffYs;
-    float resW = predW * lr + (1 - lr) * targetSz[0];
-    float resH = predH * lr + (1 - lr) * targetSz[1];
-
-    resX = std::max(0.f, std::min(static_cast<float>(imgSize.width), resX));
-    resY = std::max(0.f, std::min(static_cast<float>(imgSize.height), resY));
-    resW = std::max(10.f, std::min(static_cast<float>(imgSize.width), resW));
-    resH = std::max(10.f, std::min(static_cast<float>(imgSize.height), resH));
-
-    targetPos[0] = resX;
-    targetPos[1] = resY;
-    targetSz[0] = resW;
-    targetSz[1] = resH;
-
-    // convert center to Rect.
-    boundingBoxRes = {
-        static_cast<int>(resX - resW / 2),
-        static_cast<int>(resY - resH / 2),
-        static_cast<int>(resW),
-        static_cast<int>(resH)
-    };
+    const float resultX = std::max(0.f, std::min(static_cast<float>(imgSize.width), center.x + deltaX));
+    const float resultY = std::max(0.f, std::min(static_cast<float>(imgSize.height), center.y + deltaY));
+    const float resultWidth = std::max(10.f, std::min(static_cast<float>(imgSize.width),
+        predictedWidth * learningRate + (1.f - learningRate) * size.width));
+    const float resultHeight = std::max(10.f, std::min(static_cast<float>(imgSize.height),
+        predictedHeight * learningRate + (1.f - learningRate) * size.height));
+    center = Point2f(resultX, resultY);
+    size = Size2f(resultWidth, resultHeight);
+    boundingBoxRes = Rect(static_cast<int>(resultX - resultWidth * .5f),
+                          static_cast<int>(resultY - resultHeight * .5f),
+                          static_cast<int>(resultWidth), static_cast<int>(resultHeight));
     return true;
 }
 
