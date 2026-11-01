@@ -4,7 +4,6 @@
 
 #include "../precomp.hpp"
 #include "detail/tracker_mil_model.hpp"
-#include "detail/tracker_box_smoothing.hpp"
 
 #include "detail/tracker_feature_haar.impl.hpp"
 
@@ -371,7 +370,8 @@ namespace {
         // the sampler, but cannot move the recovery anchor or replace appearance.
         // Three consecutive supported observations permit learning again. Missing
         // observations reset that streak and retain the existing recovery policy.
-        bool verify(const Rect& proposed, const float radius, Rect& refined, bool& train, MILTrace* trace = nullptr)
+        bool verify(const Rect& proposed, const float radius, Rect& refined, bool& train,
+                    MILTrace* trace = nullptr, const bool advanceHistory = true)
         {
             const int fineRadius = std::max(4, std::min(12, cvRound(radius * .5f)));
             const double correctionLimit = std::max(1., std::min(3., radius * .12));
@@ -383,8 +383,11 @@ namespace {
             bool seedScored = false;
             bool triedProtected = false;
             train = false;
-            historyEligible = historyNovel = false;
-            reliableMotion = false;
+            if (advanceHistory)
+            {
+                historyEligible = historyNovel = false;
+                reliableMotion = false;
+            }
             for (int attempt = 0; attempt < 2; ++attempt)
             {
                 double best = -1, second = -1;
@@ -409,7 +412,7 @@ namespace {
                     if (attempt == 0 && validProposal)
                     {
                         triedProtected = true;
-                        if (verifyProtectedProposal(proposed, fineRadius, refined, train, trace))
+                        if (verifyProtectedProposal(proposed, fineRadius, refined, train, trace, advanceHistory))
                             return true;
                     }
                     continue;
@@ -446,21 +449,24 @@ namespace {
                     continue;
                 refined = choice.keepProposal ? proposed : peak;
                 const double acceptedScore = choice.keepProposal ? proposedScore : best;
-                provisional = refined;
-                weakFrames = 0;
-                const bool anchorDisagrees = !choice.disagreement && acceptedScore >= .55 &&
-                                              learningDisagrees(refined, trace);
-                if (choice.disagreement || acceptedScore < .55 || anchorDisagrees)
-                    suspendLearning();
-                else if (suspect)
-                    agreements = std::min(agreements + 1, 3);
-                train = !suspect || agreements >= 3;
-                // A strong, unambiguous seed-supported correction is an observed
-                // location even while classifier disagreement keeps learning
-                // frozen. Do not starve motion of those verified measurements.
-                reliableMotion = (!choice.disagreement && !anchorDisagrees && acceptedScore >= .65) ||
-                    (!choice.keepProposal && choice.disagreement && seedBest >= .80 && best - second >= .10);
-                fallbackReference = -1;
+                if (advanceHistory)
+                {
+                    provisional = refined;
+                    weakFrames = 0;
+                    const bool anchorDisagrees = !choice.disagreement && acceptedScore >= .55 &&
+                                                  learningDisagrees(refined, trace);
+                    if (choice.disagreement || acceptedScore < .55 || anchorDisagrees)
+                        suspendLearning();
+                    else if (suspect)
+                        agreements = std::min(agreements + 1, 3);
+                    train = !suspect || agreements >= 3;
+                    // A strong, unambiguous seed-supported correction is an observed
+                    // location even while classifier disagreement keeps learning
+                    // frozen. Do not starve motion of those verified measurements.
+                    reliableMotion = (!choice.disagreement && !anchorDisagrees && acceptedScore >= .65) ||
+                        (!choice.keepProposal && choice.disagreement && seedBest >= .80 && best - second >= .10);
+                    fallbackReference = -1;
+                }
                 if (trace)
                 {
                     trace->localAttempt = attempt;
@@ -472,10 +478,13 @@ namespace {
                 }
                 return true;
             }
-            if (!triedProtected && validProposal && verifyProtectedProposal(proposed, fineRadius, refined, train, trace))
+            if (!triedProtected && validProposal && verifyProtectedProposal(proposed, fineRadius, refined, train, trace, advanceHistory))
                 return true;
-            suspendLearning();
-            weakFrames = std::min(weakFrames + 1, 3);
+            if (advanceHistory)
+            {
+                suspendLearning();
+                weakFrames = std::min(weakFrames + 1, 3);
+            }
             return false;
         }
 
@@ -647,7 +656,8 @@ namespace {
         }
 
     private:
-        bool verifyProtectedProposal(const Rect& proposed, const int radius, Rect& refined, bool& train, MILTrace* trace)
+        bool verifyProtectedProposal(const Rect& proposed, const int radius, Rect& refined, bool& train,
+                                     MILTrace* trace, const bool advanceHistory)
         {
             int reference = -1;
             double best = -1.;
@@ -675,36 +685,32 @@ namespace {
             // template peak or let a weakly framed match establish identity.
             if (!located || nearby > best + .08 || nearby - second < .10)
                 return false;
-            const bool disagrees = learningDisagrees(proposed, trace);
+            const bool disagrees = learningDisagrees(proposed, trace, advanceHistory);
             const bool strong = best >= .70 && !disagrees;
-            if (!suspect || fallbackReference != reference)
-                agreements = 0;
-            suspect = true;
-            fallbackReference = reference;
-            agreements = strong ? std::min(agreements + 1, 3) : 0;
-            train = agreements >= 3;
-            if (!train)
+            refined = proposed;
+            if (advanceHistory)
             {
-                historyGood = 0;
-                historyEligible = historyNovel = false;
+                if (!suspect || fallbackReference != reference)
+                    agreements = 0;
+                suspect = true;
+                fallbackReference = reference;
+                agreements = strong ? std::min(agreements + 1, 3) : 0;
+                train = agreements >= 3;
+                if (!train)
+                {
+                    historyGood = 0;
+                    historyEligible = historyNovel = false;
+                }
+                reliableMotion = best >= .65 && !disagrees;
+                provisional = proposed;
+                weakFrames = 0;
             }
-            reliableMotion = best >= .65 && !disagrees;
-            refined = provisional = proposed;
-            weakFrames = 0;
             if (trace)
             {
                 trace->localDecision = "protected_fallback";
                 trace->proposalKept = true;
                 trace->accepted = proposed;
-                trace->acceptedScore = scoreAt(
-                    plane,
-                    recent,
-                    sums,
-                    squares,
-                    proposed.tl(),
-                    recentMean,
-                    recentEnergy
-                    );
+                trace->acceptedScore = scoreAt(plane, recent, sums, squares, proposed.tl(), recentMean, recentEnergy);
                 trace->seedAccepted = trace->fallbackScores[0];
                 trace->trainRequested = train;
             }
@@ -765,7 +771,7 @@ namespace {
             return best;
         }
 
-        bool learningDisagrees(const Rect& box, MILTrace* trace)
+        bool learningDisagrees(const Rect& box, MILTrace* trace, const bool advanceHistory = true)
         {
             double bestCenter = -1., support = -1.;
             int reference = 0, supportingReference = -1;
@@ -804,6 +810,8 @@ namespace {
             }
             if (disagrees)
                 return true;
+            if (!advanceHistory)
+                return false; // Localization-only calls cannot supply appearance-promotion evidence.
             historyEligible = support >= .65;
             historyNovel = bestCenter < .95;
             if (historyEligible && historyNovel && historyGood >= 11)
@@ -1082,7 +1090,6 @@ namespace {
     };
 }
 
-
 namespace {
     class TrackerMILImpl CV_FINAL : public TrackerMIL
     {
@@ -1090,6 +1097,7 @@ namespace {
         explicit TrackerMILImpl(const Params& parameters);
 
         void init(InputArray image, const Rect& boundingBox) CV_OVERRIDE;
+        void initWithTimestamp(InputArray image, const Rect& boundingBox, double imageTimeSeconds) CV_OVERRIDE;
         bool update(InputArray image, Rect& boundingBox) CV_OVERRIDE;
         bool updateWithTimestamp(InputArray image, Rect& boundingBox, double imageTimeSeconds) CV_OVERRIDE;
 
@@ -1106,7 +1114,6 @@ namespace {
         bool recover(const Mat& input, Rect& boundingBox, MILTrace* trace = nullptr);
         MILRecovery recovery;
         MILMotion motion;
-        cv::detail::TrackerBoxSmoothing outputSmoothing;
         bool updateFrame(InputArray image, Rect& boundingBox, double imageTime, bool timed);
         const unsigned long long traceId = nextMILTraceId.fetch_add(1, std::memory_order_relaxed);
         unsigned long long traceGeneration = 0;
@@ -1222,7 +1229,6 @@ void TrackerMILImpl::init(InputArray image, const Rect& boundingBox)
 {
     ++traceGeneration;
     traceUpdate = 0;
-    outputSmoothing.reset();
     MILTraceScope traceScope(traceId, traceGeneration, 0, "init", params.samplerSearchWinSize, boundingBox, recovery);
     MILTrace* trace = traceScope.get();
     const Mat input = image.getMat();
@@ -1369,7 +1375,6 @@ bool TrackerMILImpl::recover(const Mat& input, Rect& boundingBox, MILTrace* trac
     posResponse.swap(fresh.posResponse);
     detectionMap.swap(fresh.detectionMap);
     recovery.recovered(verified);
-    outputSmoothing.reset(); // A confirmed reacquisition must snap to its new location.
     motion.forgetVelocity(); // Preserve the image watermark across reacquisition.
     if (trace)
     {
@@ -1379,6 +1384,14 @@ bool TrackerMILImpl::recover(const Mat& input, Rect& boundingBox, MILTrace* trac
     }
     boundingBox = verified;
     return true;
+}
+
+void TrackerMILImpl::initWithTimestamp(InputArray image, const Rect& boundingBox, const double imageTimeSeconds)
+{
+    CV_Assert(std::isfinite(imageTimeSeconds) && imageTimeSeconds >= 0);
+    init(image, boundingBox);
+    motion.begin(imageTimeSeconds, true, params.samplerSearchWinSize, nullptr);
+    motion.forgetVelocity(); // Preserve the seed clock without inventing a motion observation.
 }
 
 bool TrackerMILImpl::update(InputArray image, Rect& boundingBox)
@@ -1403,20 +1416,17 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     CV_Assert(!input.empty() && input.dims == 2 && (input.depth() == CV_8U || input.depth() == CV_32F));
     if (recovery.enabled() && !recovery.sameSize(input))
         return traceScope.finish(false, "frame_size_changed", boundingBox);
-    if (!motion.begin(imageTime, timed, params.samplerSearchWinSize, trace))
-        return traceScope.finish(false, "non_advancing_image_time", boundingBox);
-    // This boundary runs only for admitted image times. Trace accepted/proposed
-    // remain raw; trace output and JNI receive the filtered successful rectangle.
-    const auto finishResult = [&](bool found, const char* reason) -> bool
+    // A stalled/backward clock does not prevent localization. Keep the last advancing
+    // watermark and all learned evidence unchanged; never invent time or retrain these pixels.
+    const bool advanceHistory = motion.begin(imageTime, timed, params.samplerSearchWinSize, trace);
+    if (!advanceHistory && trace)
     {
-        if (!timed)
-            outputSmoothing.reset(); // Legacy update has no captured-image clock.
-        else if (found)
-            boundingBox = outputSmoothing.apply(boundingBox, imageTime, input.size());
-        else
-            outputSmoothing.missed();
-        return traceScope.finish(found, reason, boundingBox);
-    };
+        trace->imageTime = imageTime;
+        trace->timed = timed;
+        trace->motionInterval = 0;
+        trace->detectionRadius = std::max<double>(params.samplerSearchWinSize, motion.radius);
+        trace->motionDirection = Point2f();
+    }
     if (recovery.enabled())
     {
         if (trace)
@@ -1425,10 +1435,10 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
             trace->phase = "prepare_appearance";
         }
         recovery.prepare(input);
-        if (recovery.lost())
+        if (recovery.lost() && advanceHistory)
         {
             const bool found = recover(input, boundingBox, trace);
-            return finishResult(found, nullptr);
+            return traceScope.finish(found, nullptr, boundingBox);
         }
     }
     if (trace)
@@ -1452,13 +1462,14 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     CV_Assert(samplers[0]);
     samplers[0].staticCast<TrackerSamplerCSC>()->setMode(TrackerSamplerCSC::MODE_DETECT);
     samplers[0].staticCast<TrackerSamplerCSC>()->setDetectionSearch(
-        static_cast<float>(motion.radius), motion.direction);
+        static_cast<float>(std::max<double>(params.samplerSearchWinSize, motion.radius)),
+        advanceHistory ? motion.direction : Point2f());
     sampler->sampling(intImage, lastBoundingBox);
     // Borrowed: valid until the next sampler->sampling() call below, and only
     // used before it (the model takes its own copy in setMode()).
     const std::vector<Mat>& detectSamples = sampler->getSamples();
     if (detectSamples.empty())
-        return finishResult(false, "no_detection_samples");
+        return traceScope.finish(false, "no_detection_samples", boundingBox);
 
     //extract features from new samples
     featureSet->extraction(detectSamples);
@@ -1481,10 +1492,10 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
         model->getTrackerStateEstimator()->estimate(model->getConfidenceMaps());
     if (!currentState)
     {
-        if (!recovery.enabled())
-            return finishResult(false, "no_estimated_state");
+        if (!recovery.enabled() || !advanceHistory)
+            return traceScope.finish(false, "no_estimated_state", boundingBox);
         const bool found = recover(input, boundingBox, trace);
-        return finishResult(found, nullptr);
+        return traceScope.finish(found, nullptr, boundingBox);
     }
     Rect candidate(
         static_cast<int>(currentState->getTargetPosition().x),
@@ -1511,16 +1522,16 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
                 trace->milSecond = value;
         }
     }
-    bool train = true;
+    bool train = advanceHistory;
     if (recovery.enabled())
     {
         Rect refined;
-        if (!recovery.verify(candidate, params.samplerSearchWinSize, refined, train, trace))
+        if (!recovery.verify(candidate, params.samplerSearchWinSize, refined, train, trace, advanceHistory))
         {
-            if (!recovery.needsRecovery())
-                return finishResult(false, "local_rejected");
+            if (!advanceHistory || !recovery.needsRecovery())
+                return traceScope.finish(false, advanceHistory ? "local_rejected" : "non_advancing_no_match", boundingBox);
             const bool found = recover(input, boundingBox, trace);
-            return finishResult(found, nullptr);
+            return traceScope.finish(found, nullptr, boundingBox);
         }
         candidate = refined;
         currentState->setTargetPosition(candidate.tl());
@@ -1534,9 +1545,10 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     }
     if (!train)
     {
-        motion.observe(candidate, recovery.motionReliable());
-        if (trace) trace->motionReliable = recovery.motionReliable();
-        return finishResult(true, "accepted_without_learning");
+        if (advanceHistory)
+            motion.observe(candidate, recovery.motionReliable());
+        if (trace) trace->motionReliable = advanceHistory && recovery.motionReliable();
+        return traceScope.finish(true, advanceHistory ? "accepted_without_learning" : "non_advancing_localized", boundingBox);
     }
 
     if (trace)
@@ -1557,7 +1569,7 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
     {
         posSamples.clear();
         recovery.suspendLearning();
-        return finishResult(false, "no_training_samples");
+        return traceScope.finish(false, "no_training_samples", boundingBox);
     }
 
     //extract features
@@ -1586,10 +1598,16 @@ bool TrackerMILImpl::updateFrame(InputArray image, Rect& boundingBox, const doub
 
     posSamples.clear();
     posResponse.clear();
-    return finishResult(true, "accepted_and_trained");
+    return traceScope.finish(true, "accepted_and_trained", boundingBox);
 }
 
 }}  // namespace tracking::impl
+
+void TrackerMIL::initWithTimestamp(InputArray image, const Rect& boundingBox, double imageTimeSeconds)
+{
+    CV_Assert(std::isfinite(imageTimeSeconds) && imageTimeSeconds >= 0);
+    init(image, boundingBox);
+}
 
 bool TrackerMIL::updateWithTimestamp(InputArray image, Rect& boundingBox, double imageTimeSeconds)
 {

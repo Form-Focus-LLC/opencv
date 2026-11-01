@@ -789,13 +789,17 @@ public:
     // Java bindings require class-qualified nested types and default values.
     Ptr<TrackerMIL> create(const TrackerMIL::Params &parameters = TrackerMIL::Params());
 
-    /** @brief Update using the current image's monotonic timestamp in seconds.
-     * Non-advancing timestamps return false without training. Reinitialize after
-     * a seek. Successful output uses per-instance, output-only One Euro smoothing;
-     * classification, verification and learning retain raw coordinates. Three misses,
-     * reacquisition or a gap above 0.5 seconds resets smoothing. Output lag is capped
-     * at three working-image pixels per edge. Unsafe raw bounds pass through unchanged.
-     * The legacy update method retains raw output with per-update motion timing.
+    /** @brief Initialize MIL and its captured-image clock together.
+     * Replaying the seed timestamp can localize but cannot train the seed again.
+     */
+    CV_WRAP virtual void initWithTimestamp(InputArray image, const Rect& boundingBox, double imageTimeSeconds);
+
+    /** @brief Update using captured-image time in seconds.
+     * Non-advancing timestamps still run localization, using an isotropic bounded
+     * search without classifier/appearance learning, velocity updates or recovery
+     * confirmations. They cannot move the clock watermark backward. A successful
+     * return is a measured raw box; false still means no verified location.
+     * Reinitialize after a seek. Legacy update retains per-update timing.
      */
     CV_WRAP virtual bool updateWithTimestamp(InputArray image, CV_OUT Rect& boundingBox, double imageTimeSeconds);
 
