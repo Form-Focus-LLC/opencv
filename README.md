@@ -1,5 +1,39 @@
 ## OpenCV: Open Source Computer Vision Library
 
+## Form Focus Android binary fork
+
+This repository contains the committed source used to build the Form Focus
+custom Android OpenCV binary. The maintained implementation is on the
+`FORM-FOCUS-MASTER` branch. This summary is limited to source, public headers,
+and commit history visible in this repository.
+
+### Binary-facing changes
+
+* `TrackerMIL` reuses tracking buffers, hardens initialization, and exposes
+  captured-image timestamp entry points for initialization and updates.
+* Timestamp-aware MIL updates keep the image-time watermark monotonic.
+  Replayed or non-advancing frames can localize without training appearance,
+  advancing velocity, or confirming recovery.
+* MIL search expansion uses motion-aware bounds, while recovery and candidate
+  verification retain explicit miss and unsafe-geometry behavior.
+* Shared tracker geometry preserves the seed aspect ratio and bounds expansion
+  relative to the seed box. Successful output boxes receive output-only One
+  Euro smoothing while raw search and classifier state stay unsmoothed.
+* `TrackerNano` and `TrackerVit` expose caller-owned temporal-state update paths
+  for serialized detector resources. Their APIs define timestamp, reset,
+  geometry, miss, and exception behavior in the public tracking header.
+* The Nano and ViT paths accept documented full-frame inputs, including Android
+  RGBA where declared, and perform their crop, normalization, and tracking-state
+  updates inside the native implementation.
+* Video-module build files include the added shared tracker smoothing support.
+
+The exact maintained delta can be reviewed with
+`git diff upstream/4.x...FORM-FOCUS-MASTER`. The primary public API changes are
+in
+[`modules/video/include/opencv2/video/tracking.hpp`](modules/video/include/opencv2/video/tracking.hpp),
+and the shared geometry and smoothing implementation is in
+[`modules/video/src/tracking/detail/tracker_box_smoothing.hpp`](modules/video/src/tracking/detail/tracker_box_smoothing.hpp).
+
 
 ### Resources
 
