@@ -32,7 +32,7 @@ jobs:
         run: >-
           cmake -S . -B build -G Ninja
           -D CMAKE_BUILD_TYPE=Release
-          -D BUILD_LIST=core,imgproc,imgcodecs,video,dnn
+          -D BUILD_LIST=core,imgproc,imgcodecs,video,dnn,ts
           -D BUILD_TESTS=ON
           -D BUILD_PERF_TESTS=OFF
           -D BUILD_EXAMPLES=OFF
