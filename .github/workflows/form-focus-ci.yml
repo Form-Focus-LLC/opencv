@@ -1,0 +1,54 @@
+name: Form Focus CI
+
+on:
+  push:
+    branches:
+      - FORM-FOCUS-MASTER
+  pull_request:
+    branches:
+      - FORM-FOCUS-MASTER
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: form-focus-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tracker-build:
+    name: Tracker build and smoke tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Configure tracker modules
+        run: >-
+          cmake -S . -B build -G Ninja
+          -D CMAKE_BUILD_TYPE=Release
+          -D BUILD_LIST=core,imgproc,imgcodecs,video,dnn,ts
+          -D BUILD_TESTS=ON
+          -D BUILD_PERF_TESTS=OFF
+          -D BUILD_EXAMPLES=OFF
+          -D BUILD_opencv_apps=OFF
+          -D BUILD_opencv_python3=OFF
+          -D BUILD_JAVA=OFF
+          -D WITH_FFMPEG=OFF
+          -D WITH_GSTREAMER=OFF
+          -D WITH_GTK=OFF
+          -D WITH_IPP=OFF
+          -D WITH_QT=OFF
+
+      - name: Build tracker tests
+        run: cmake --build build --target opencv_test_video
+
+      - name: Run data-independent video smoke tests
+        run: >-
+          build/bin/opencv_test_video
+          --gtest_filter=BackgroundSubtractorMOG2.*:BackgroundSubtractorKNN.*
